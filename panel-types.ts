@@ -8,7 +8,7 @@ export type ModelInfo = {
   id: string
   name?: string
   description?: string
-  variants?: Array<{ id: string }>
+  variants?: Array<{ id: string; settings?: { reasoningEffort?: string } }>
   enabled?: boolean
   status?: string
   cost?: Array<{ input: number; output?: number }>

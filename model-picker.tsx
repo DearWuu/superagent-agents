@@ -65,8 +65,10 @@ export function ModelPicker(props: {
   favorites: () => Set<string>
   providerName: (providerID: string) => string
   current?: { providerID: string; id: string }
+  /** Stored variant of a model: shown as `#variant` and highlighted in the variant list. */
+  variantOf?: (model: ModelInfo) => string | undefined
   onFavorite: (model: ModelInfo) => void
-  onSelect: (model: ModelInfo) => void
+  onSelect: (model: ModelInfo, variant?: string) => void
   onClose: () => void
 }) {
   const tokens = props.context.theme
@@ -74,7 +76,24 @@ export function ModelPicker(props: {
   const accent = tokens.hue?.accent?.[200] ?? tokens.text.base
   const [query, setQuery] = createSignal("")
   const [selected, setSelected] = createSignal<string | undefined>(props.current ? pickerKey(props.current) : undefined)
+  const [level, setLevel] = createSignal<"model" | "variant">("model")
+  const [variantModel, setVariantModel] = createSignal<ModelInfo>()
+  const [variantIndex, setVariantIndex] = createSignal(0)
   const dimensions = useTerminalDimensions()
+
+  /** The model default first, then the model's variants in catalog order. */
+  const variantRows = createMemo(() => {
+    const model = variantModel()
+    if (!model) return []
+    return [
+      { label: "默认（不指定档位）", id: undefined as string | undefined, effort: undefined as string | undefined },
+      ...(model.variants ?? []).map((variant) => ({
+        label: variant.id,
+        id: variant.id as string | undefined,
+        effort: variant.settings?.reasoningEffort,
+      })),
+    ]
+  })
 
   /** Empty query keeps the sections; a query flattens them, as the native picker does. */
   const rows = createMemo<PickerRow[]>(() => {
@@ -131,17 +150,55 @@ export function ModelPicker(props: {
   })
 
   function move(delta: number) {
+    if (level() === "variant") {
+      const list = variantRows()
+      if (list.length === 0) return
+      setVariantIndex((variantIndex() + delta + list.length) % list.length)
+      return
+    }
     const list = picks()
     if (list.length === 0) return
     setSelected(pickerKey(list[(activeIndex() + delta + list.length) % list.length].model))
   }
+  /** Opens the variant list on the stored variant, or on the model default. */
+  function enterVariant(model: ModelInfo) {
+    setVariantModel(model)
+    const stored = props.variantOf?.(model)
+    const index = stored ? (model.variants ?? []).findIndex((variant) => variant.id === stored) : -1
+    // The default row sits first; a stored variant shifts the highlight by one.
+    setVariantIndex(index >= 0 ? index + 1 : 0)
+    setLevel("variant")
+  }
+  function selectModel(model: ModelInfo) {
+    if ((model.variants?.length ?? 0) > 0) enterVariant(model)
+    else props.onSelect(model, props.variantOf?.(model))
+  }
+  /** Confirms a variant row; the first row is the model default (`id` undefined). */
+  function chooseVariant(row: { id?: string }) {
+    const model = variantModel()
+    if (!model) return
+    // Back to the model list first: the host may keep the dialog open after the pick.
+    back()
+    props.onSelect(model, row.id)
+  }
   function choose() {
+    if (level() === "variant") {
+      const row = variantRows()[variantIndex()]
+      if (row) chooseVariant(row)
+      return
+    }
     const row = picks()[activeIndex()]
-    if (row) props.onSelect(row.model)
+    if (row) selectModel(row.model)
   }
   function favorite() {
     const row = picks()[activeIndex()]
     if (row) props.onFavorite(row.model)
+  }
+  /** Esc goes back to the model list; at the model level it falls through to the dialog close. */
+  function back() {
+    if (level() !== "variant") return false
+    setLevel("model")
+    setVariantModel(undefined)
   }
 
   props.context.keymap.layer(() => ({
@@ -154,6 +211,10 @@ export function ModelPicker(props: {
       {
         bind: "home",
         run: () => {
+          if (level() === "variant") {
+            setVariantIndex(0)
+            return
+          }
           const list = picks()
           if (list.length > 0) setSelected(pickerKey(list[0].model))
         },
@@ -161,12 +222,18 @@ export function ModelPicker(props: {
       {
         bind: "end",
         run: () => {
+          if (level() === "variant") {
+            const list = variantRows()
+            if (list.length > 0) setVariantIndex(list.length - 1)
+            return
+          }
           const list = picks()
           if (list.length > 0) setSelected(pickerKey(list[list.length - 1].model))
         },
       },
       { bind: "return", run: choose },
       { bind: "ctrl+f", run: favorite },
+      { bind: "escape", run: back },
     ],
   }))
 
@@ -183,79 +250,68 @@ export function ModelPicker(props: {
   const textColor = (active: boolean) => (active ? theme.text.action.primary.focused : theme.text.base)
   const secondaryColor = (active: boolean) => (active ? theme.text.action.primary.focused : theme.text.muted)
 
+  const variantModelLabel = () => variantModel()?.name || variantModel()?.id || ""
+
   return (
     <box paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
       <box flexDirection="column">
         <box flexDirection="row" justifyContent="space-between" gap={2} paddingLeft={1}>
           <text fg={theme.text.base}>
-            <b>{props.title}</b>
+            <b>{level() === "variant" ? `选择思考档位：${variantModelLabel()}` : props.title}</b>
           </text>
-          <text fg={theme.text.muted} onMouseUp={() => props.onClose()}>
+          <text fg={theme.text.muted} onMouseUp={() => (level() === "variant" ? back() : props.onClose())}>
             esc
           </text>
         </box>
-        <box paddingTop={1} paddingLeft={1}>
-          <input
-            flexGrow={1}
-            onInput={(value) => {
-              setQuery(value)
-              setSelected(undefined)
-            }}
-            focusedBackgroundColor={theme.background.formfield.focused}
-            focusedTextColor={theme.text.formfield.focused}
-            cursorColor={theme.text.base}
-            placeholder="Search"
-            placeholderColor={theme.text.muted}
-            ref={(renderable) => {
-              setTimeout(() => {
-                if (!renderable.isDestroyed) renderable.focus()
-              }, 1)
-            }}
-          />
-        </box>
+        <Show when={level() === "model"}>
+          <box paddingTop={1} paddingLeft={1}>
+            <input
+              flexGrow={1}
+              onInput={(value) => {
+                setQuery(value)
+                setSelected(undefined)
+              }}
+              focusedBackgroundColor={theme.background.formfield.focused}
+              focusedTextColor={theme.text.formfield.focused}
+              cursorColor={theme.text.base}
+              placeholder="Search"
+              placeholderColor={theme.text.muted}
+              ref={(renderable) => {
+                setTimeout(() => {
+                  if (!renderable.isDestroyed) renderable.focus()
+                }, 1)
+              }}
+            />
+          </box>
+        </Show>
       </box>
-      <Show
-        when={rows().length > 0}
-        fallback={
-          <text fg={theme.text.muted}>{query().trim() ? "No results found" : "No items available"}</text>
-        }
-      >
+      <Show when={level() === "variant"}>
         <box flexDirection="column">
-          <For each={visible().rows}>
+          <For each={variantRows()}>
             {(row, index) => {
-              if (row.kind === "header") {
-                return (
-                  <box paddingTop={index() === 0 ? 0 : 1} paddingLeft={1}>
-                    <text fg={accent}>
-                      <b>{row.title}</b>
-                    </text>
-                  </box>
-                )
+              const active = () => variantIndex() === index()
+              const current = () => {
+                const model = variantModel()
+                return model ? props.variantOf?.(model) === row.id : false
               }
-              const active = () => activeKey() === pickerKey(row.model)
-              const current = () => Boolean(props.current) && pickerKey(props.current!) === pickerKey(row.model)
               return (
                 <box
                   flexDirection="row"
                   marginLeft={-1}
                   paddingRight={1}
                   backgroundColor={active() ? theme.background.action.primary.focused : undefined}
-                  onMouseMove={() => setSelected(pickerKey(row.model))}
-                  onMouseDown={() => setSelected(pickerKey(row.model))}
-                  onMouseUp={() => props.onSelect(row.model)}
+                  onMouseMove={() => setVariantIndex(index())}
+                  onMouseDown={() => setVariantIndex(index())}
+                  onMouseUp={() => chooseVariant(row)}
                 >
-                  {/* The marker keeps its own cells so titles line up with unmarked rows, as in DialogSelect. */}
                   <text width={2} flexShrink={0} fg={active() ? textColor(active()) : theme.text.formfield.selected}>
-                    {current() ? "● " : "  "}
+                    {current() && row.id !== undefined ? "● " : "  "}
                   </text>
                   <text flexGrow={1} wrapMode="none" overflow="hidden" fg={textColor(active())}>
-                    {active() ? <b>{row.model.name || row.model.id}</b> : row.model.name || row.model.id}
-                    <span style={{ fg: secondaryColor(active()) }}>
-                      {" " + props.providerName(row.model.providerID)}
-                    </span>
+                    {active() ? <b>{row.label}</b> : row.label}
                   </text>
-                  <Show when={row.favorite || isFreeModel(row.model)}>
-                    <text fg={secondaryColor(active())}>{row.favorite ? "*" : "Free"}</text>
+                  <Show when={row.effort}>
+                    <text fg={secondaryColor(active())}>{row.effort}</text>
                   </Show>
                 </box>
               )
@@ -263,11 +319,78 @@ export function ModelPicker(props: {
           </For>
         </box>
       </Show>
+      <Show when={level() === "model"}>
+        <Show
+          when={rows().length > 0}
+          fallback={
+            <text fg={theme.text.muted}>{query().trim() ? "No results found" : "No items available"}</text>
+          }
+        >
+          <box flexDirection="column">
+            <For each={visible().rows}>
+              {(row, index) => {
+                if (row.kind === "header") {
+                  return (
+                    <box paddingTop={index() === 0 ? 0 : 1} paddingLeft={1}>
+                      <text fg={accent}>
+                        <b>{row.title}</b>
+                      </text>
+                    </box>
+                  )
+                }
+                const active = () => activeKey() === pickerKey(row.model)
+                const current = () => Boolean(props.current) && pickerKey(props.current!) === pickerKey(row.model)
+                const storedVariant = () => props.variantOf?.(row.model)
+                return (
+                  <box
+                    flexDirection="row"
+                    marginLeft={-1}
+                    paddingRight={1}
+                    backgroundColor={active() ? theme.background.action.primary.focused : undefined}
+                    onMouseMove={() => setSelected(pickerKey(row.model))}
+                    onMouseDown={() => setSelected(pickerKey(row.model))}
+                    onMouseUp={() => selectModel(row.model)}
+                  >
+                    {/* The marker keeps its own cells so titles line up with unmarked rows, as in DialogSelect. */}
+                    <text width={2} flexShrink={0} fg={active() ? textColor(active()) : theme.text.formfield.selected}>
+                      {current() ? "● " : "  "}
+                    </text>
+                    <text flexGrow={1} wrapMode="none" overflow="hidden" fg={textColor(active())}>
+                      {active() ? <b>{row.model.name || row.model.id}</b> : row.model.name || row.model.id}
+                      <span style={{ fg: secondaryColor(active()) }}>
+                        {" " + props.providerName(row.model.providerID)}
+                      </span>
+                      <Show when={storedVariant()}>
+                        <span style={{ fg: secondaryColor(active()) }}>{` #${storedVariant()}`}</span>
+                      </Show>
+                    </text>
+                    <Show when={row.favorite || isFreeModel(row.model)}>
+                      <text fg={secondaryColor(active())}>{row.favorite ? "*" : "Free"}</text>
+                    </Show>
+                  </box>
+                )
+              }}
+            </For>
+          </box>
+        </Show>
+      </Show>
       <box flexDirection="row" justifyContent="space-between" gap={2} paddingLeft={1}>
-        <text fg={theme.text.muted}>
-          {"Favorite "}
-          <span style={{ fg: theme.text.base }}>ctrl+f</span>
-        </text>
+        <Show
+          when={level() === "model"}
+          fallback={
+            <text fg={theme.text.muted}>
+              {"Enter "}
+              <span style={{ fg: theme.text.base }}>确认</span>
+              {"  esc "}
+              <span style={{ fg: theme.text.base }}>返回</span>
+            </text>
+          }
+        >
+          <text fg={theme.text.muted}>
+            {"Favorite "}
+            <span style={{ fg: theme.text.base }}>ctrl+f</span>
+          </text>
+        </Show>
       </box>
     </box>
   )

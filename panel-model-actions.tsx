@@ -140,9 +140,9 @@ export function createModelActions(deps: {
       }
     }
     await loadPreferences()
-    const picked = await new Promise<ModelInfo | undefined>((resolve) => {
+    const picked = await new Promise<{ model: ModelInfo; variant?: string } | undefined>((resolve) => {
       let settled = false
-      const done = (value: ModelInfo | undefined) => {
+      const done = (value: { model: ModelInfo; variant?: string } | undefined) => {
         if (settled) return
         settled = true
         resolve(value)
@@ -156,9 +156,10 @@ export function createModelActions(deps: {
             favorites={pickerFavorites}
             providerName={providerName}
             current={current}
+            variantOf={(model) => preferences().variant[pickerKey(model)]}
             onFavorite={(model) => void toggleFavorite(model)}
-            onSelect={(model) => {
-              done(model)
+            onSelect={(model, variant) => {
+              done({ model, variant })
               context.ui.dialog.clear()
             }}
             onClose={() => done(undefined)}
@@ -168,7 +169,21 @@ export function createModelActions(deps: {
       )
     })
     if (!picked) return
-    return { model: picked, providerID: picked.providerID, id: picked.id, variant: preferences().variant[pickerKey(picked)] }
+    await rememberVariant(picked.model, picked.variant)
+    return { model: picked.model, providerID: picked.model.providerID, id: picked.model.id, variant: picked.variant }
+  }
+
+  /** Stores or clears the variant this model was last picked with, next to its favorite/recent entries. */
+  async function rememberVariant(model: ModelInfo, variant?: string) {
+    const key = pickerKey(model)
+    setPreferences(
+      await updateModelPreference(preferencePath, (current) => {
+        const variants = { ...current.variant }
+        if (variant === undefined) delete variants[key]
+        else variants[key] = variant
+        return { variant: variants }
+      }),
+    )
   }
 
   async function applyDefaultModel(model: ModelInfo, variant?: string) {
@@ -464,6 +479,7 @@ export function createModelActions(deps: {
     openDefaults,
     openModel,
     pickModel,
+    rememberVariant,
     switchModelCore,
     convergeFlagships,
   }
