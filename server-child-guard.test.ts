@@ -1,6 +1,6 @@
 /**
  * 子代理拦截与计数/并发：F2 提问与嵌套派发拒绝（真实 setup + 假 ctx）、
- * F1 默认模型接线（a–g）、A1 在途派生与实体化、A2 抛错归还与超期回收、
+ * F1 默认模型接线（a–k）、A1 在途派生与实体化、A2 抛错归还与超期回收、
  * A3 readLimit 上溯、A4 metadata 串行读-改-写。
  */
 import { afterEach, describe, expect, test } from "bun:test"
@@ -29,7 +29,7 @@ type FakeSession = {
 type HarnessOptions = {
   sessions: FakeSession[]
   entries?: Record<string, Array<{ key: string; value: unknown }>>
-  models?: Array<{ providerID: string; id: string }>
+  models?: Array<{ providerID: string; id: string; variants?: Array<{ id: string }> }>
   entryListThrows?: boolean
 }
 
@@ -372,6 +372,76 @@ describe("F1 默认模型接线（真实 setup，注入只进交宿主的输入�
       expect(h.nativeInputs).toHaveLength(1)
       expect(h.nativeInputs[0].model).toBeUndefined()
       expect(result.output).toContain("done")
+    })
+  })
+
+  test("(h) fixed 无 variant → 补 low，只改交宿主的输入并记录来源", async () => {
+    tempState()
+    const entries = [
+      { key: "superagent.default-policy", value: "fixed" },
+      { key: "superagent.default-model", value: "qodercn/deepseek-flash" },
+    ]
+    const models = [
+      {
+        providerID: "qodercn",
+        id: "deepseek-flash",
+        variants: [{ id: "none" }, { id: "low" }, { id: "medium" }],
+      },
+    ]
+    const h = guarded({ entries: { [ROOT]: entries }, models })
+    await withSetup(h, async () => {
+      const input = { agent: "worker", description: "任务", prompt: "go" }
+      await dispatch(h, input, "call-h")
+      expect(h.nativeInputs[0].model).toBe("qodercn/deepseek-flash#low")
+      expect(input).toEqual({ agent: "worker", description: "任务", prompt: "go" })
+      expect(
+        readJsonl(process.env.SUPERAGENT_HOOK_LOG!).find((record) => record.event === "dispatch-model-resolved"),
+      ).toMatchObject({ model: "qodercn/deepseek-flash#low", variant: "low", variantSource: "default-low" })
+    })
+  })
+
+  test("(i) fixed 条目已带 #high → 不降级", async () => {
+    tempState()
+    const entries = [
+      { key: "superagent.default-policy", value: "fixed" },
+      { key: "superagent.default-model", value: "qodercn/deepseek-flash#high" },
+    ]
+    const models = [
+      { providerID: "qodercn", id: "deepseek-flash", variants: [{ id: "low" }, { id: "high" }] },
+    ]
+    const h = guarded({ entries: { [ROOT]: entries }, models })
+    await withSetup(h, async () => {
+      await dispatch(h, { agent: "worker", prompt: "go" }, "call-i")
+      expect(h.nativeInputs[0].model).toBe("qodercn/deepseek-flash#high")
+    })
+  })
+
+  test("(j) fixed 模型 variants 为空数组 → 保持无 variant", async () => {
+    tempState()
+    const entries = [
+      { key: "superagent.default-policy", value: "fixed" },
+      { key: "superagent.default-model", value: "qodercn/deepseek-flash" },
+    ]
+    const h = guarded({
+      entries: { [ROOT]: entries },
+      models: [{ providerID: "qodercn", id: "deepseek-flash", variants: [] }],
+    })
+    await withSetup(h, async () => {
+      await dispatch(h, { agent: "worker", prompt: "go" }, "call-j")
+      expect(h.nativeInputs[0].model).toBe("qodercn/deepseek-flash")
+    })
+  })
+
+  test("(k) inherit 且 root 无 variant → 不补档", async () => {
+    tempState()
+    const h = guarded({
+      entries: { [ROOT]: [{ key: "superagent.default-policy", value: "inherit" }] },
+      models: [{ providerID: "base", id: "root", variants: [{ id: "none" }, { id: "low" }] }],
+    })
+    h.sessions.get(ROOT)!.model = "base/root"
+    await withSetup(h, async () => {
+      await dispatch(h, { agent: "worker", prompt: "go" }, "call-k")
+      expect(h.nativeInputs[0].model).toBe("base/root")
     })
   })
 })

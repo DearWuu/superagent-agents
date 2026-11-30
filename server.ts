@@ -121,6 +121,7 @@ import {
   isModelAvailable,
   readDefaultPolicy,
   resolveDispatchModel,
+  withLowThinkingVariant,
 } from "./server-default-model"
 import { DEFAULT_OVERSIGHT_LEVEL } from "./oversight"
 import {
@@ -929,7 +930,7 @@ export default {
 
     /**
      * 无显式 `input.model` 时的默认模型解析（F1）：读 root 策略与续跑子会话，
-     * 判定目标后用 `ctx.model.list()` 校验可用性；任何异常都 fail-open。
+     * fixed 目标按模型目录补最低开启思考档并校验可用性；任何异常都 fail-open。
      */
     const resolveDefaultDispatchModel = async (nativeInput: any, context: any) => {
       const callerSessionID = typeof context?.sessionID === "string" ? context.sessionID : undefined
@@ -957,11 +958,21 @@ export default {
           child,
         })
         const mode = steerTarget ? "steer" : "new"
-        const model = decision.target ? formatModelRef(decision.target) : undefined
+        if (!decision.target) return { reason: decision.reason }
+        let target = decision.target
+        let model = formatModelRef(target)
         if (!model) return { reason: decision.reason }
+        let variantSource: "default-low" | undefined
         let available = false
         try {
-          available = isModelAvailable(collectModelKeys(await ctx.model.list()), decision.target!)
+          const catalog = await ctx.model.list()
+          if (decision.reason === "fixed") {
+            const resolved = withLowThinkingVariant(target, catalog)
+            if (resolved.variant !== target.variant) variantSource = "default-low"
+            target = resolved
+            model = formatModelRef(target)!
+          }
+          available = isModelAvailable(collectModelKeys(catalog), target)
         } catch (cause) {
           log({
             event: "dispatch-default-model-unavailable",
@@ -991,6 +1002,8 @@ export default {
           mode,
           reason: decision.reason,
           model,
+          variant: target.variant,
+          variantSource,
           root: rootID,
         })
         return { model, reason: decision.reason }

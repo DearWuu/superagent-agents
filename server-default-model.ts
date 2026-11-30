@@ -1,6 +1,6 @@
 /**
  * 默认模型派工的纯逻辑：从 root 指令条目读默认策略，结合每子代理策略与
- * 续跑子会话的当前模型，判定本次派工是否要注入目标模型。
+ * 续跑子会话的当前模型判定注入目标，并为 fixed 目标补最低开启思考档。
  *
  * 上游是 server.ts 的派工接线（读条目、读会话、校验可用性都由它注入）；
  * 本模块只做判定，不做 I/O。
@@ -108,6 +108,29 @@ function conclude(
     return { reason: "same" }
   }
   return { target, reason }
+}
+
+/** 取模型条目中按目录顺序排列的最低开启思考档；关闭思考与默认档不算。 */
+export function lowThinkingVariant(entry: unknown): string | undefined {
+  if (!isObject(entry) || !Array.isArray(entry.variants)) return undefined
+  for (const variant of entry.variants) {
+    if (!isObject(variant) || typeof variant.id !== "string") continue
+    const id = variant.id.trim()
+    const normalized = id.toLowerCase()
+    if (id && normalized !== "none" && normalized !== "default") return id
+  }
+  return undefined
+}
+
+/** fixed 默认模型未指定 variant 时，从模型目录补最低开启思考档。 */
+export function withLowThinkingVariant(target: ModelRef, listOutput: unknown): ModelRef {
+  if (target.variant !== undefined) return target
+  const match = asArray(listOutput).find(
+    (item) =>
+      item?.providerID === target.providerID && (item?.id === target.id || item?.modelID === target.id),
+  )
+  const variant = lowThinkingVariant(match)
+  return variant ? { ...target, variant } : target
 }
 
 /** 把 `ctx.model.list()` 的返回值摊成 `providerID/modelID` 集合。 */

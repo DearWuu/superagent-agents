@@ -7,9 +7,11 @@ import { describe, expect, test } from "bun:test"
 import {
   collectModelKeys,
   isModelAvailable,
+  lowThinkingVariant,
   readDefaultPolicy,
   readPerChildPolicy,
   resolveDispatchModel,
+  withLowThinkingVariant,
 } from "./server-default-model"
 import { executeSubagentWithInterrupt } from "./server"
 import { createDispatchLedger } from "./subagent-status"
@@ -138,6 +140,53 @@ describe("resolveDispatchModel", () => {
     const result = resolveDispatchModel({ ...base, steer: false, child: { model: "openai/gpt-5" } })
     expect(result.reason).toBe("fixed")
     expect(result.target).toBeDefined()
+  })
+})
+
+describe("lowThinkingVariant", () => {
+  test("按目录顺序取第一个非 none/default 档位", () => {
+    expect(
+      lowThinkingVariant({ variants: [{ id: "none" }, { id: "low" }, { id: "medium" }] }),
+    ).toBe("low")
+    expect(lowThinkingVariant({ variants: [{ id: "low" }, { id: "high" }, { id: "max" }] })).toBe("low")
+    expect(lowThinkingVariant({ variants: [{ id: " NONE " }, { id: "DEFAULT" }, { id: "low" }] })).toBe("low")
+  })
+
+  test("空数组、仅 none、仅 default 都没有可补档位", () => {
+    expect(lowThinkingVariant({ variants: [] })).toBeUndefined()
+    expect(lowThinkingVariant({ variants: [{ id: "none" }] })).toBeUndefined()
+    expect(lowThinkingVariant({ variants: [{ id: "default" }] })).toBeUndefined()
+  })
+
+  test("variants 非数组、字段缺失或条目残缺时返回 undefined", () => {
+    expect(lowThinkingVariant({ variants: "low" })).toBeUndefined()
+    expect(lowThinkingVariant({})).toBeUndefined()
+    expect(lowThinkingVariant(undefined)).toBeUndefined()
+    expect(lowThinkingVariant({ variants: [{}, { id: 1 }, null] })).toBeUndefined()
+  })
+})
+
+describe("withLowThinkingVariant", () => {
+  const target = { providerID: "qodercn", id: "deepseek-flash" }
+  const entry = { providerID: "qodercn", id: "deepseek-flash", variants: [{ id: "none" }, { id: "low" }] }
+
+  test("{data:[...]} 中按 providerID + id 匹配并补档", () => {
+    expect(withLowThinkingVariant(target, { data: [entry] })).toEqual({ ...target, variant: "low" })
+  })
+
+  test("裸数组中按 providerID + modelID 匹配并补档", () => {
+    const { id, ...withoutID } = entry
+    expect(withLowThinkingVariant(target, [{ ...withoutID, modelID: id }])).toEqual({ ...target, variant: "low" })
+  })
+
+  test("target 已带 high 时原样返回，不降级", () => {
+    const high = { ...target, variant: "high" }
+    expect(withLowThinkingVariant(high, { data: [entry] })).toBe(high)
+  })
+
+  test("找不到模型或没有可补档位时原样返回", () => {
+    expect(withLowThinkingVariant(target, { data: [] })).toBe(target)
+    expect(withLowThinkingVariant(target, [{ ...entry, variants: [] }])).toBe(target)
   })
 })
 
