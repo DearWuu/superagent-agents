@@ -57,6 +57,8 @@ type FakeSession = {
   id: string
   parentID?: string
   directory?: string
+  /** 宿主 `session.get` 实际返回的工作目录形态。 */
+  location?: { directory?: string }
   model?: string
   title?: string
   metadata?: Record<string, unknown>
@@ -642,6 +644,72 @@ describe("E-01 kept 子会话续跑不被默认模型改模型", () => {
     )
     expect(String(error.message)).toContain("模型不可修改")
     expect(logRecords("kept-model-denied")).toHaveLength(1)
+    await h.dispose()
+  })
+})
+
+describe("工作目录缺失时的范围判定（真实宿主只给 location.directory）", () => {
+  const write = (h: any, input: any) =>
+    h.hooks["tool:execute.before"]({ tool: "write", sessionID: "ses_child", id: "call-w", input })
+
+  test("只有 location.directory 时绝对路径越界仍被拒绝", async () => {
+    const h = await setup({
+      sessions: [
+        { id: "ses_root", location: { directory: "/repo" } },
+        { id: "ses_child", parentID: "ses_root", location: { directory: "/repo" } },
+      ],
+      entries: { ses_child: [{ key: SCOPE_ENTRY_KEY, value: ["/repo/src"] }] },
+    })
+    const error = await rejected(write(h, { path: "/repo/other/a.ts", content: "x" }))
+    expect(String(error.message)).toContain("超出任务书范围")
+    expect(logRecords("scope-denied")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("只有 location.directory 时范围内绝对路径放行", async () => {
+    const h = await setup({
+      sessions: [
+        { id: "ses_root", location: { directory: "/repo" } },
+        { id: "ses_child", parentID: "ses_root", location: { directory: "/repo" } },
+      ],
+      entries: { ses_child: [{ key: SCOPE_ENTRY_KEY, value: ["/repo/src"] }] },
+    })
+    await write(h, { path: "/repo/src/a.ts", content: "x" })
+    expect(logRecords("scope-denied")).toHaveLength(0)
+    expect(logRecords("scope-allowed")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("完全没有工作目录时绝对范围仍能拒绝绝对越界目标", async () => {
+    const h = await setup({
+      sessions: [{ id: "ses_root" }, { id: "ses_child", parentID: "ses_root" }],
+      entries: { ses_child: [{ key: SCOPE_ENTRY_KEY, value: ["/repo/src"] }] },
+    })
+    const error = await rejected(write(h, { path: "/repo/other/a.ts", content: "x" }))
+    expect(String(error.message)).toContain("超出任务书范围")
+    expect(logRecords("scope-denied")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("没有工作目录且目标是相对路径时按放行处理", async () => {
+    const h = await setup({
+      sessions: [{ id: "ses_root" }, { id: "ses_child", parentID: "ses_root" }],
+      entries: { ses_child: [{ key: SCOPE_ENTRY_KEY, value: ["/repo/src"] }] },
+    })
+    await write(h, { path: "other/a.ts", content: "x" })
+    expect(logRecords("scope-denied")).toHaveLength(0)
+    expect(logRecords("scope-skipped").length).toBeGreaterThan(0)
+    await h.dispose()
+  })
+
+  test("没有工作目录且范围全为相对路径时按放行处理", async () => {
+    const h = await setup({
+      sessions: [{ id: "ses_root" }, { id: "ses_child", parentID: "ses_root" }],
+      entries: { ses_child: [{ key: SCOPE_ENTRY_KEY, value: ["src"] }] },
+    })
+    await write(h, { path: "/repo/other/a.ts", content: "x" })
+    expect(logRecords("scope-denied")).toHaveLength(0)
+    expect(logRecords("scope-skipped").length).toBeGreaterThan(0)
     await h.dispose()
   })
 })

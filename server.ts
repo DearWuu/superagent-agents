@@ -1426,7 +1426,7 @@ export default {
         })
         return
       }
-      if (!baseDir) {
+      if (!baseDir && !path.isAbsolute(target)) {
         log({
           event: "scope-skipped",
           decision: "allow",
@@ -1438,7 +1438,21 @@ export default {
         })
         return
       }
-      if (pathWithinScope(target, scope, baseDir)) {
+      // 工作目录未知时只有绝对范围可判定；绝对目标不需要 baseDir。
+      const effectiveScope = baseDir ? scope : scope.filter((item) => path.isAbsolute(item))
+      if (effectiveScope.length === 0) {
+        log({
+          event: "scope-skipped",
+          decision: "allow",
+          sessionID,
+          callID: event.id,
+          tool: event.tool,
+          path: target,
+          note: "会话工作目录未知，相对范围无法判定，按放行处理",
+        })
+        return
+      }
+      if (pathWithinScope(target, effectiveScope, baseDir)) {
         log({
           event: "scope-allowed",
           decision: "allow",

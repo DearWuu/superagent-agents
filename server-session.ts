@@ -529,8 +529,13 @@ export async function writeSessionScope(ctx: any, sessionID: string, scope: stri
 /** 读会话工作目录：会话自带的 directory；读不到返回 undefined（判定按放行处理）。 */
 export async function readSessionDirectory(ctx: any, sessionID: string): Promise<string | undefined> {
   const info = await ctx.session.get({ sessionID })
-  const directory = isObject(info) ? info.directory : undefined
-  return typeof directory === "string" && directory.length > 0 ? directory : undefined
+  if (!isObject(info)) return undefined
+  // 宿主 `session.get` 不返回顶层 directory，工作目录在 `location.directory`。
+  const direct = typeof info.directory === "string" && info.directory ? info.directory : undefined
+  if (direct) return direct
+  const location = isObject(info.location) ? info.location : undefined
+  const nested = typeof location?.directory === "string" && location.directory ? location.directory : undefined
+  return nested
 }
 
 /**
