@@ -1,5 +1,5 @@
 /**
- * Server 的定时扫描器：超时状态探针与超长上下文自动压缩。
+ * Server 的定时扫描器：超时状态探针、停滞升级与超长上下文自动压缩。
  *
  * 扫描器只依赖注入的会话查询/compact 回调与状态层声明，入口文件只负责
  * 把它们接到真实 ctx 并启动定时器。
@@ -12,6 +12,7 @@ import { isCriticSession } from "./critic"
 import { contextWarnThreshold, modelContextWindow } from "./context-policy"
 import { parseModelRef } from "./server-models"
 import { findRoot, readRootCollabEnabled } from "./server-session"
+import { formatStallNotice, messageTime } from "./subagent-status"
 import {
   CONTEXT_WARN_TOKENS,
   PROBE_AFTER_MS,
@@ -55,6 +56,20 @@ export function toProbeCandidate(item: any): ProbeCandidate {
 }
 
 /**
+ * 该子会话是否处于「活跃且开工已满阈值」：critic 会话、回合已结束的会话都排除。
+ * 探针与停滞评估共用这一判定，避免两套口径。
+ */
+export function isProbeActive(candidate: ProbeCandidate, now: number): boolean {
+  if (!candidate.id) return false
+  if (isCriticSession(candidate)) return false
+  const busy = candidate.busy
+  if (busy === undefined) return false
+  // 回合已结束（idle 不早于 busy）：不看。
+  if (candidate.idle !== undefined && candidate.idle >= busy) return false
+  return now - busy >= PROBE_AFTER_MS
+}
+
+/**
  * 该子会话是否该探：当前忙碌周期还开着（有 busy，且 idle 缺省或早于 busy），
  * 开工距今已满阈值；残留的 idle/outcome 不参与排除（完成看护负责已收尾的会话）。
  * 每个忙碌周期只探一次：`probed` 记录上次探针对应的 busy，同一个 busy 才跳过；
@@ -65,18 +80,15 @@ export function shouldProbe(
   now: number,
   probed: ReadonlyMap<string, number> | ReadonlySet<string>,
 ): boolean {
-  if (!candidate.id) return false
-  if (isCriticSession(candidate)) return false
+  if (!isProbeActive(candidate, now)) return false
   const busy = candidate.busy
   if (busy === undefined) return false
-  // 回合已结束（idle 不早于 busy）：不探。
-  if (candidate.idle !== undefined && candidate.idle >= busy) return false
   if (probed instanceof Map) {
     if (probed.get(candidate.id) === busy) return false
   } else if ((probed as ReadonlySet<string>).has(candidate.id)) {
     return false
   }
-  return now - busy >= PROBE_AFTER_MS
+  return true
 }
 
 /** root 配置判定结果的缓存时长：写入的 `superagent.*` 条目最多 60 秒后生效。 */
@@ -115,6 +127,115 @@ function defaultProbeClaim(sessionID: string, busy: number): boolean {
   return claimProbe(probeClaimKey(sessionID, busy))
 }
 
+/**
+ * 停滞升级阈值：连续两次扫描都没有新进展，就不再发探针，
+ * 改为上报 root 收口（交进度与未完成项，再决定续跑、拆分或升级模型）。
+ */
+export const STALL_PROBE_LIMIT = 2
+
+/** 一个子会话的停滞状态：上次评估时的进展标记、连续无进展次数、是否已上报。 */
+type StallState = {
+  /** 上次评估时的进展标记；undefined 表示还没有基线。 */
+  marker?: number
+  /** 连续扫描没有进展的次数。 */
+  count: number
+  /** 本轮停滞是否已经上报过 root（出现新进展前不重复上报）。 */
+  reported: boolean
+}
+
+/** 停滞判定的结果。 */
+type StallVerdict = {
+  /** 是否已经停滞到要放弃探针、改为上报 root。 */
+  stalled: boolean
+  /** 连续无进展次数。 */
+  count: number
+  /** 本轮停滞是否已经上报过。 */
+  reported: boolean
+  /** 上次的进展标记（最新消息时间）。 */
+  lastProgressAt?: number
+}
+
+/**
+ * 停滞判定：比较本次扫描读到的进展标记与上次记录的标记。
+ * 每个扫描 tick 都会评估一次（与本忙碌周期是否探过无关）：
+ * 标记前进或读不到 → 按「有进展」处理，计数清零；标记没前进 → 计数 +1，达到阈值即停滞。
+ * 读不到或读失败按「有进展」处理（fail-open）：不误报停滞，也不阻断派工。
+ */
+async function judgeStall(
+  deps: ProbeScannerDeps,
+  stalls: Map<string, StallState>,
+  sessionID: string,
+): Promise<StallVerdict> {
+  const state = stalls.get(sessionID) ?? { count: 0, reported: false }
+  // 没有进展来源：保持原有探针语义，不做停滞判定。
+  if (!deps.readProgress) {
+    stalls.set(sessionID, state)
+    return { stalled: false, count: 0, reported: false }
+  }
+  let marker: number | undefined
+  try {
+    marker = await deps.readProgress(sessionID)
+  } catch (cause) {
+    deps.log({ event: "stall-progress-failed", decision: "error", sessionID, cause: errorText(cause) })
+    marker = undefined
+  }
+  // 读不到进展按「有进展」处理：清零并照常发探针。
+  if (marker === undefined) {
+    state.count = 0
+    state.reported = false
+    stalls.set(sessionID, state)
+    return { stalled: false, count: 0, reported: false }
+  }
+  const previous = state.marker
+  if (previous === undefined || marker > previous) {
+    // 首次建立基线，或有新进展：停滞计数清零。
+    state.marker = marker
+    state.count = 0
+    state.reported = false
+    stalls.set(sessionID, state)
+    return { stalled: false, count: 0, reported: false, lastProgressAt: marker }
+  }
+  // 进展标记没有前进：连续无进展的扫描次数 +1。
+  state.count += 1
+  stalls.set(sessionID, state)
+  return {
+    stalled: state.count >= STALL_PROBE_LIMIT,
+    count: state.count,
+    reported: state.reported,
+    lastProgressAt: previous,
+  }
+}
+
+/** 停滞上报：复用 root 通知通道；失败只记日志，不影响会话本身。 */
+async function reportStall(
+  deps: ProbeScannerDeps,
+  input: { rootID: string; sessionID: string; stallCount: number; lastProgressAt?: number },
+): Promise<void> {
+  if (!deps.notifyStall) return
+  const text = formatStallNotice({ childID: input.sessionID, stallCount: input.stallCount })
+  try {
+    await deps.notifyStall({
+      sessionID: input.rootID,
+      text,
+      description: "子代理停滞",
+      metadata: {
+        source: "superagent-agents",
+        childID: input.sessionID,
+        stallCount: input.stallCount,
+        lastProgressAt: input.lastProgressAt,
+      },
+    })
+  } catch (cause) {
+    deps.log({
+      event: "stall-notify-failed",
+      decision: "error",
+      root: input.rootID,
+      sessionID: input.sessionID,
+      cause: errorText(cause),
+    })
+  }
+}
+
 export type ProbeScannerDeps = {
   /** 列出全部会话（root 与各层子会话都在内）。 */
   listSessions: () => Promise<ProbeCandidate[]>
@@ -127,6 +248,18 @@ export type ProbeScannerDeps = {
   sendProbe: (sessionID: string, text: string) => Promise<void>
   /** 跨实例去重：返回 false 表示别的实例已经探过这个会话的这个忙碌周期。 */
   claim?: (sessionID: string, busy: number) => boolean
+  /**
+   * 读子会话的进展标记（最新一条消息的时间，毫秒）；读不到返回 undefined。
+   * 不提供就不做停滞判定，探针语义与升级前一致。
+   */
+  readProgress?: (sessionID: string) => Promise<number | undefined>
+  /** 停滞升级后通知 root：复用既有 root 提醒/通知通道，不新造第二套。 */
+  notifyStall?: (input: {
+    sessionID: string
+    text: string
+    description: string
+    metadata: Record<string, unknown>
+  }) => Promise<void>
   /** 插件卸载后，尚未完成的扫描不得再发探针。 */
   signal?: AbortSignal
   log: (record: Record<string, unknown>) => void
@@ -140,6 +273,8 @@ export type ProbeScannerDeps = {
 export function createProbeScanner(deps: ProbeScannerDeps) {
   /** sessionID → 已探过的忙碌周期（busy）；同一周期不重复探，新周期可再探。 */
   const probed = new Map<string, number>()
+  /** sessionID → 停滞状态：上次探针的进展标记、连续无进展次数、是否已上报。 */
+  const stalls = new Map<string, StallState>()
   const now = deps.now ?? Date.now
   /** root → 是否带 superagent 配置及其读取时刻；超过 TTL 重读。 */
   const configured: ConfiguredCache = new Map()
@@ -161,7 +296,9 @@ export function createProbeScanner(deps: ProbeScannerDeps) {
       for (const candidate of candidates) {
         if (deps.signal?.aborted) break
         const at = now()
-        if (!shouldProbe(candidate, at, probed)) continue
+        // 活跃判定：critic、回合已结束的会话不看；开工未满阈值的不看。
+        // 停滞评估与探针都从这里进入，保证每个 tick 都评估停滞。
+        if (!isProbeActive(candidate, at)) continue
         let rootID: string | undefined
         try {
           rootID = await deps.resolveRoot(candidate.id)
@@ -194,6 +331,33 @@ export function createProbeScanner(deps: ProbeScannerDeps) {
         }
         if (!managed) continue
         if (deps.signal?.aborted) break
+        // 停滞评估：每个扫描 tick 都做一次，与本忙碌周期是否探过无关。
+        // 连续两次扫描没有新进展就不再发探针，改报 root 收口。
+        const stall = await judgeStall(deps, stalls, candidate.id)
+        if (stall.stalled) {
+          if (!stall.reported) {
+            // 本轮停滞只上报一次；出现新进展前不重复打扰 root。
+            const state = stalls.get(candidate.id)
+            if (state) state.reported = true
+            deps.log({
+              event: "stall-detected",
+              decision: "allow",
+              root: rootID,
+              sessionID: candidate.id,
+              stallCount: stall.count,
+              lastProgressAt: stall.lastProgressAt,
+            })
+            await reportStall(deps, {
+              rootID,
+              sessionID: candidate.id,
+              stallCount: stall.count,
+              lastProgressAt: stall.lastProgressAt,
+            })
+          }
+          continue
+        }
+        // 探针：本忙碌周期只探一次（跨实例 claim 去重）。
+        if (!shouldProbe(candidate, at, probed)) continue
         const busy = candidate.busy
         if (busy === undefined) continue
         // 跨实例声明：按 sessionID + 忙碌周期去重。
@@ -230,6 +394,8 @@ export function createCtxProbeScanner(
     log?: (record: Record<string, unknown>) => void
     limit?: number
     signal?: AbortSignal
+    /** 停滞升级后通知 root；缺省就不通知（只记日志）。 */
+    notifyStall?: ProbeScannerDeps["notifyStall"]
   } = {},
 ) {
   const write = options.log ?? log
@@ -254,8 +420,19 @@ export function createCtxProbeScanner(
     sendProbe: async (sessionID, text) => {
       await ctx.session.prompt({ sessionID, text, delivery: "steer" })
     },
+    // 进展标记：该子会话最新一条消息的时间（不要求模型自己写进度文件）。
+    readProgress: async (sessionID) => {
+      const messages = await readSessionMessages(ctx, sessionID)
+      let latest = 0
+      for (const message of messages) {
+        const at = messageTime(message)
+        if (at > latest) latest = at
+      }
+      return latest > 0 ? latest : undefined
+    },
     claim: options.claim ?? defaultProbeClaim,
     rootIsEnabled: (rootID) => readRootCollabEnabled(ctx, rootID),
+    notifyStall: options.notifyStall,
     log: write,
     now: options.now,
     signal: options.signal,

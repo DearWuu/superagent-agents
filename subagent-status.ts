@@ -412,6 +412,14 @@ export function formatWatchReminder(input: { childID: string; state: CompletionS
   return `[superagent] 监测到子代理 ${input.childID} 已停止（${input.state}），此前没有收到完成确认；如已知晓可忽略。`
 }
 
+/**
+ * 停滞上报正文：连续两次探针之间都没有新进展，请 root 收口，
+ * 交进度与未完成项，再决定续跑、拆分或升级模型。
+ */
+export function formatStallNotice(input: { childID: string; stallCount: number }): string {
+  return `[superagent] 子代理 ${input.childID} 已两次无进展，请收口：交进度与未完成项，再决定续跑、拆分或升级模型。连续无进展 ${input.stallCount} 次。`
+}
+
 function noticeMetadata(message: Record<string, any>): Record<string, any> | undefined {
   if (isRecord(message.metadata)) return message.metadata
   if (isRecord(message.payload) && isRecord(message.payload.metadata)) return message.payload.metadata

@@ -6,6 +6,8 @@
  * 边界与拒绝信号。
  */
 
+import path from "node:path"
+
 import { isCriticSession } from "./critic"
 import { isFlagshipSession } from "./flagship"
 import {
@@ -480,6 +482,83 @@ export function pickVictim(
   const stale = eligible.filter((child) => child.stale).sort(byBusy)
   if (stale.length > 0) return { child: stale[0], reason: "stale-evict" }
   return undefined
+}
+
+/* --------------------------- 写入范围（scope） --------------------------- */
+
+/** 子会话的写入范围条目：值是允许写入的路径数组（仓库相对或绝对）。 */
+export const SCOPE_ENTRY_KEY = "superagent.scope"
+
+/**
+ * 解析 scope 条目的值：接受路径数组本身，也接受数组 JSON 字符串；
+ * 格式非法时抛错，由调用方按 fail-open 放行并留日志。
+ */
+export function parseScopeValue(value: unknown): string[] {
+  let raw: unknown = value
+  if (typeof value === "string") {
+    try {
+      raw = JSON.parse(value)
+    } catch {
+      throw new Error("scope 条目不是合法 JSON")
+    }
+  }
+  if (!Array.isArray(raw)) throw new Error("scope 条目不是路径数组")
+  return raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+/**
+ * 读会话自己的 scope 条目：没有条目返回 undefined（闸门不启用，直接放行）；
+ * 条目值非法时抛错，调用方按 fail-open 处理。
+ */
+export async function readSessionScope(ctx: any, sessionID: string): Promise<string[] | undefined> {
+  const entries = asArray(await ctx.session.instructions.entry.list({ sessionID }))
+  const entry = entries.find((item) => item?.key === SCOPE_ENTRY_KEY)
+  if (!entry) return undefined
+  return parseScopeValue(entry.value)
+}
+
+/** 把 scope 写到会话自己的指令条目；写入失败由调用方记日志。 */
+export async function writeSessionScope(ctx: any, sessionID: string, scope: string[]): Promise<boolean> {
+  await ctx.session.instructions.entry.put({ sessionID, key: SCOPE_ENTRY_KEY, value: scope })
+  return true
+}
+
+/** 读会话工作目录：会话自带的 directory；读不到返回 undefined（判定按放行处理）。 */
+export async function readSessionDirectory(ctx: any, sessionID: string): Promise<string | undefined> {
+  const info = await ctx.session.get({ sessionID })
+  const directory = isObject(info) ? info.directory : undefined
+  return typeof directory === "string" && directory.length > 0 ? directory : undefined
+}
+
+/**
+ * 路径归一化：绝对路径直接解析，相对路径按会话工作目录解析；
+ * 工作目录未知时相对路径无法判定，返回 undefined。
+ */
+export function resolveScopePath(raw: string, baseDir?: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (path.isAbsolute(trimmed)) return path.resolve(trimmed)
+  if (!baseDir) return undefined
+  return path.resolve(baseDir, trimmed)
+}
+
+/**
+ * 目标路径是否落在任一 scope 之内：scope 视为目录前缀，
+ * 目录本身算命中；`..` 已在 resolve 阶段归一化，逃出目录即不算命中。
+ */
+export function pathWithinScope(target: string, scope: string[], baseDir?: string): boolean {
+  const resolvedTarget = resolveScopePath(target, baseDir)
+  if (!resolvedTarget) return false
+  return scope.some((item) => {
+    const dir = resolveScopePath(item, baseDir)
+    if (!dir) return false
+    if (resolvedTarget === dir) return true
+    const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep
+    return resolvedTarget.startsWith(prefix)
+  })
 }
 
 /**

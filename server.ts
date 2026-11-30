@@ -101,6 +101,9 @@
  */
 
 
+import { readFileSync, statSync } from "node:fs"
+import path from "node:path"
+
 import { Schema } from "effect"
 
 import { criticReview, lastAssistantText } from "./critic"
@@ -117,8 +120,7 @@ import {
 } from "./flagship-admission"
 import { normalizeModelDelegationModel, sameModelDelegationModel } from "./model-delegation"
 import {
-  collectModelKeys,
-  isModelAvailable,
+  isModelTargetAvailable,
   readDefaultPolicy,
   resolveDispatchModel,
   withLowThinkingVariant,
@@ -155,14 +157,18 @@ import {
   markFlagshipSession,
   markModelDelegationSession,
   markRuntimeBackground,
+  pathWithinScope,
   pickVictim,
   readAgentInfo,
   readKeptSubagents,
   readKeptSubagentsSafe,
   readLimit,
   readRootCollabEnabled,
+  readSessionDirectory,
   readSessionModel,
+  readSessionScope,
   toChild,
+  writeSessionScope,
 } from "./server-session"
 import {
   DEFAULT_MAX_SUBAGENTS,
@@ -191,6 +197,8 @@ import {
   type DispatchLedger,
   type DispatchPatch,
 } from "./subagent-status"
+
+export { formatStallNotice } from "./subagent-status"
 
 export {
   CRITIC_ENABLED_KEY,
@@ -233,6 +241,7 @@ export {
   isContextOverLimit,
   shouldCheckContext,
   shouldProbe,
+  STALL_PROBE_LIMIT,
   startProbeTimer,
   toProbeCandidate,
 } from "./server-scanners"
@@ -308,6 +317,13 @@ export async function registerSuperagentSkills(ctx: any, write: (record: Record<
 export const SUBAGENT_INTERRUPT_TIMEOUT_MS = 10_000
 export const SUBAGENT_INTERRUPT_POLL_MS = 50
 
+/** 任务书超长告警阈值（字符）：超过只告警不阻断派工。 */
+export const BRIEF_WARN_CHARS = 6000
+/** 写入闸门判定范围的工具：shell 等其它工具不做路径判定。 */
+export const SCOPE_GUARDED_TOOLS = ["write", "edit"]
+/** 写入越界的拒绝文案：指向 Superagent 裁决，不自行放宽。 */
+export const SCOPE_DENY_MESSAGE = "写入路径超出任务书范围，需 Superagent 裁决后扩大 scope 后再写。"
+
 /** 对账周期：默认 60s；`SUPERAGENT_STATUS_RECONCILE_MS` 只用于测试与排查。 */
 function reconcileIntervalMs() {
   const raw = Number(process.env.SUPERAGENT_STATUS_RECONCILE_MS)
@@ -320,8 +336,78 @@ function fallbackTimeoutMs() {
   return Number.isFinite(raw) && raw >= 10 ? raw : FALLBACK_TIMEOUT_MS
 }
 
+/**
+ * 读 package.json 的版本：读不到写 unknown，绝不抛错。
+ * 只读 version 字段，不读也不打印其他配置、密钥。
+ */
+export function readPackageVersion(dir: string): string {
+  try {
+    const raw = readFileSync(path.join(dir, "package.json"), "utf8")
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    if (typeof parsed?.version === "string" && parsed.version) return parsed.version
+  } catch {
+    // 读不到就保持 unknown：指纹只是排查信息，不能拖垮 setup。
+  }
+  return "unknown"
+}
+
+/**
+ * root 通知通道：看护提醒、完成通知与探针停滞上报共用同一条投递路径。
+ * 显式用 steer 投递以可靠唤醒父会话；老宿主不认 delivery 字段时降级重试。
+ */
+export function createRootNotifier(
+  ctx: any,
+  write: (record: Record<string, unknown>) => void = log,
+) {
+  return async (input: {
+    sessionID: string
+    text: string
+    description: string
+    metadata?: Record<string, unknown>
+  }) => {
+    if (typeof ctx.session?.synthetic !== "function") throw new Error("宿主不支持 session.synthetic")
+    try {
+      await ctx.session.synthetic({ ...input, delivery: "steer" })
+    } catch (cause) {
+      write({
+        event: "status-notify-steer-fallback",
+        decision: "allow",
+        sessionID: input.sessionID,
+        cause: errorText(cause),
+      })
+      await ctx.session.synthetic(input)
+    }
+  }
+}
+
+/**
+ * 读入口文件的最后修改时间：同一个版本的两个副本靠 mtime 区分新旧。
+ * 读不到写 unknown，绝不抛错。
+ */
+export function readEntryMtime(dir: string): string {
+  try {
+    const stat = statSync(path.join(dir, "server.ts"))
+    return stat.mtime.toISOString()
+  } catch {
+    return "unknown"
+  }
+}
+
+/**
+ * 运行指纹：实际加载目录与包版本。
+ * 用来核对「加载路径是不是预期的那个副本」；读不到就写 unknown，绝不抛错。
+ * 只读目录、package.json 的 version 与入口文件 mtime，不读也不打印密钥、配置原文。
+ */
+export function runtimeFingerprint(): { dir: string; version: string; entryMtime: string } {
+  const dir = typeof import.meta.dir === "string" && import.meta.dir ? import.meta.dir : "unknown"
+  return { dir, version: readPackageVersion(dir), entryMtime: readEntryMtime(dir) }
+}
+
 const SUBAGENT_INTERRUPT_DESCRIPTION =
   "续跑已有子代理时默认排队，不打断当前运行；只有显式 true 才先中断并等待停止。设为 false 与缺省行为相同。"
+
+const SUBAGENT_SCOPE_DESCRIPTION =
+  "本次派工允许写入的路径范围（仓库相对路径或绝对路径）；超出范围的写入会被服务端拒绝，需 Superagent 裁决后扩大 scope。"
 
 function abortError(signal?: AbortSignal) {
   const reason = signal?.reason
@@ -416,18 +502,43 @@ export async function interruptBeforeSubagentSteer(
   }
 }
 
-/** 原生 subagent 的工具输入：只关心续跑目标、interrupt 开关与后台标记。 */
+/** 原生 subagent 的工具输入：只关心续跑目标、interrupt 开关、scope 与后台标记。 */
 function subagentInput(input: unknown): {
   sessionID?: string
   interrupt?: unknown
+  scope?: string[]
   background: boolean
   native: unknown
 } {
   if (!isObject(input)) return { background: false, native: input }
   const sessionID = typeof input.sessionID === "string" && input.sessionID.length > 0 ? input.sessionID : undefined
   const background = input.background === true
-  const { interrupt, ...native } = input
-  return { sessionID, interrupt, background, native }
+  const { interrupt, scope, ...native } = input
+  return { sessionID, interrupt, scope: normalizeScopeInput(scope), background, native }
+}
+
+/**
+ * 解析派工参数里的 scope：只接受字符串数组，空白项丢弃；
+ * 缺省或非法返回 undefined（不启用写入闸门）。
+ */
+export function normalizeScopeInput(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const items = value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+  return items.length > 0 ? items : undefined
+}
+
+/** 任务书长度：只算文本字段（prompt/description），不算标识类字段。 */
+export function measureBriefChars(input: unknown): number {
+  if (!isObject(input)) return 0
+  let total = 0
+  for (const field of ["prompt", "description"]) {
+    const value = input[field]
+    if (typeof value === "string") total += value.length
+  }
+  return total
 }
 
 /** execute.before 登记的调用信息；计数字段只在槽位仍被占用时有值。 */
@@ -447,6 +558,8 @@ type PendingSubagentCall = {
   delegatedModel?: unknown
   callerSessionID?: string
   delegatedTitle?: string
+  /** 本次派工声明的写入范围：落到子会话的 `superagent.scope` 条目。 */
+  scope?: string[]
 }
 
 /** 派发成功后回调：让宿主接线登记看护项。 */
@@ -599,6 +712,30 @@ export async function executeSubagentWithInterrupt(
       }
     }
   }
+  // 续跑：目标子会话已知，投递前先把本次 scope 写进它的指令条目，
+  // 让写入闸门在子会话收到新任务后立即生效。
+  if (parsed.scope && parsed.sessionID) {
+    try {
+      await writeSessionScope(ctx, parsed.sessionID, parsed.scope)
+      log({
+        event: "dispatch-scope-applied",
+        decision: "allow",
+        callID: callID ?? null,
+        childSessionID: parsed.sessionID,
+        mode: "steer",
+        scope: parsed.scope,
+      })
+    } catch (cause) {
+      log({
+        event: "dispatch-scope-failed",
+        decision: "error",
+        callID: callID ?? null,
+        childSessionID: parsed.sessionID,
+        mode: "steer",
+        cause: errorText(cause),
+      })
+    }
+  }
   // 默认模型只注入到交给宿主的输入；execute.before 已经看过原始 event.input。
   let nativeInput: any = parsed.native
   const explicitModel =
@@ -683,36 +820,43 @@ export async function executeSubagentWithInterrupt(
   return result
 }
 
-function hasSubagentInterruptField(input: any) {
+function hasSubagentField(input: any, field: string) {
   const fields = input?.fields
-  if (isObject(fields)) return Object.prototype.hasOwnProperty.call(fields, "interrupt")
+  if (isObject(fields)) return Object.prototype.hasOwnProperty.call(fields, field)
   if (isObject(input) && input.type === "object" && isObject(input.properties)) {
-    return Object.prototype.hasOwnProperty.call(input.properties, "interrupt")
+    return Object.prototype.hasOwnProperty.call(input.properties, field)
   }
   return false
 }
 
-/** 给原生 subagent schema 追加可选 interrupt；返回 undefined 表示无法安全扩展。 */
-function withSubagentInterruptField(input: any) {
+/**
+ * 给原生 subagent schema 追加可选字段（interrupt 与 scope）：
+ * 返回 undefined 表示无法安全扩展——此时宿主可能已剥离未知的 interrupt 字段，
+ * 继续包装会误判调用方的意图，所以保持现状不包装。
+ */
+function withSubagentFields(input: any) {
+  const needInterrupt = !hasSubagentField(input, "interrupt")
+  const needScope = !hasSubagentField(input, "scope")
+  if (!needInterrupt && !needScope) return input
   const fields = input?.fields
   if (isObject(fields)) {
-    if (hasSubagentInterruptField(input)) return input
     if (typeof input.pipe !== "function" || typeof Schema.fieldsAssign !== "function") return undefined
-    return input.pipe(
-      Schema.fieldsAssign({
-        interrupt: Schema.optional(Schema.Boolean).annotate({ description: SUBAGENT_INTERRUPT_DESCRIPTION }),
-      }),
-    )
+    const assign: Record<string, any> = {}
+    if (needInterrupt) {
+      assign.interrupt = Schema.optional(Schema.Boolean).annotate({ description: SUBAGENT_INTERRUPT_DESCRIPTION })
+    }
+    if (needScope) {
+      assign.scope = Schema.optional(Schema.Array(Schema.String)).annotate({ description: SUBAGENT_SCOPE_DESCRIPTION })
+    }
+    return input.pipe(Schema.fieldsAssign(assign))
   }
   if (isObject(input) && input.type === "object" && isObject(input.properties)) {
-    if (hasSubagentInterruptField(input)) return input
-    return {
-      ...input,
-      properties: {
-        ...input.properties,
-        interrupt: { type: "boolean", description: SUBAGENT_INTERRUPT_DESCRIPTION },
-      },
+    const properties = { ...input.properties }
+    if (needInterrupt) properties.interrupt = { type: "boolean", description: SUBAGENT_INTERRUPT_DESCRIPTION }
+    if (needScope) {
+      properties.scope = { type: "array", items: { type: "string" }, description: SUBAGENT_SCOPE_DESCRIPTION }
     }
+    return { ...input, properties }
   }
   return undefined
 }
@@ -746,22 +890,30 @@ export async function registerSubagentInterrupt(
           return
         }
         editor.update(TOOL_NAME, (mutable: any) => {
-          const alreadyExtended = hasSubagentInterruptField(mutable.input)
-          const extended = withSubagentInterruptField(mutable.input)
+          const hadInterrupt = hasSubagentField(mutable.input, "interrupt")
+          const hadScope = hasSubagentField(mutable.input, "scope")
+          const extended = withSubagentFields(mutable.input)
           if (extended === undefined) {
             write({
               event: "subagent-interrupt-unavailable",
               decision: "error",
-              note: "原生 subagent schema 无法追加 interrupt，保留原生 steer，不包装执行",
+              note: "原生 subagent schema 无法追加 interrupt/scope，保留原生 steer，不包装执行",
             })
             return
           }
           mutable.input = extended
-          if (!alreadyExtended) {
+          if (!hadInterrupt) {
             write({
               event: "subagent-interrupt-schema-extended",
               decision: "allow",
               note: "原生 subagent schema 已追加 interrupt",
+            })
+          }
+          if (!hadScope) {
+            write({
+              event: "subagent-scope-schema-extended",
+              decision: "allow",
+              note: "原生 subagent schema 已追加 scope",
             })
           }
           const execute = mutable.execute
@@ -864,27 +1016,18 @@ export default {
       log,
     })
 
+    /**
+     * root 通知通道：看护提醒、完成通知与探针停滞上报共用同一条投递路径。
+     * 停滞上报复用它，不新造第二套通知通道。
+     */
+    const notifyParent = createRootNotifier(ctx, log)
+
     /** 看护器：登记子代理、完成/后台通知与周期对账都在这里。 */
     const watcher = createStatusWatcher({
       readSession: async (sessionID) => ctx.session.get({ sessionID }),
       readMessages: async (sessionID) => asArray(await ctx.session.context({ sessionID })),
       readEntries: async (sessionID) => asArray(await ctx.session.instructions.entry.list({ sessionID })),
-      notifyParent: async (input) => {
-        if (typeof ctx.session?.synthetic !== "function") throw new Error("宿主不支持 session.synthetic")
-        try {
-          // 完成通知必须可靠唤醒父会话：显式用 steer 投递，不进静默 queue。
-          await ctx.session.synthetic({ ...input, delivery: "steer" })
-        } catch (cause) {
-          // 老宿主不认 delivery 字段：降级重试不带 delivery；两败才走既有失败路径。
-          log({
-            event: "status-notify-steer-fallback",
-            decision: "allow",
-            sessionID: input.sessionID,
-            cause: errorText(cause),
-          })
-          await ctx.session.synthetic(input)
-        }
-      },
+      notifyParent,
       markRuntime: async (sessionID, background) => {
         await markRuntimeBackground(ctx, { sessionID, background })
       },
@@ -959,6 +1102,23 @@ export default {
         })
         const mode = steerTarget ? "steer" : "new"
         if (!decision.target) return { reason: decision.reason }
+        // 受保护子会话的模型不可改：kept 名单里的续跑目标一律不注入默认模型，
+        // 让它保持当前模型继续工作。名单读不到按「不在名单」处理（fail-open）。
+        if (steerTarget) {
+          const kept = await readKeptSubagentsSafe(ctx, callerSessionID, rootID, { sessionID: callerSessionID })
+          if (kept?.has(steerTarget)) {
+            log({
+              event: "dispatch-default-model-kept",
+              decision: "allow",
+              mode,
+              root: rootID,
+              childSessionID: steerTarget,
+              reason: "kept-model-locked",
+              policy: decision.reason,
+            })
+            return { reason: decision.reason, warning: "受保护子会话，未注入默认模型" }
+          }
+        }
         let target = decision.target
         let model = formatModelRef(target)
         if (!model) return { reason: decision.reason }
@@ -972,7 +1132,7 @@ export default {
             target = resolved
             model = formatModelRef(target)!
           }
-          available = isModelAvailable(collectModelKeys(catalog), target)
+          available = isModelTargetAvailable(catalog, target)
         } catch (cause) {
           log({
             event: "dispatch-default-model-unavailable",
@@ -1035,6 +1195,7 @@ export default {
         next.flagshipMarkRoot = entry.flagshipMarkRoot ?? entry.flagshipRoot
       }
       if (entry.steerMarkTarget !== undefined) next.steerMarkTarget = entry.steerMarkTarget
+      if (entry.scope !== undefined) next.scope = entry.scope
       if (Object.keys(next).length > 1) pending.set(callID, next)
       else pending.delete(callID)
     }
@@ -1208,7 +1369,108 @@ export default {
     const NESTED_DISPATCH_DENY_MESSAGE =
       "子代理不得再派发子代理：请在当前会话内完成；做不完或需要并行的部分写进报告交给 Superagent。"
 
+    /**
+     * 写入闸门：带 scope 的会话写文件时按范围判定，越界即拒绝。
+     * 无 scope 条目直接放行（存量派工不受影响）；读取失败 fail-open 放行并留日志。
+     * 只判 write/edit，shell 等其它工具不做路径判定。
+     */
+    const enforceWriteScope = async (event: any) => {
+      const sessionID = typeof event?.sessionID === "string" ? event.sessionID : undefined
+      if (!sessionID) return
+      let scope: string[] | undefined
+      try {
+        scope = await readSessionScope(ctx, sessionID)
+      } catch (cause) {
+        log({
+          event: "scope-read-failed",
+          decision: "allow",
+          sessionID,
+          callID: event.id,
+          note: "scope 条目读取失败，按无范围放行",
+          cause: errorText(cause),
+        })
+        return
+      }
+      if (!scope || scope.length === 0) return
+      const input = isObject(event.input) ? event.input : undefined
+      const target =
+        typeof input?.filePath === "string" && input.filePath
+          ? input.filePath
+          : typeof input?.path === "string" && input.path
+            ? input.path
+            : undefined
+      if (!target) {
+        log({
+          event: "scope-skipped",
+          decision: "allow",
+          sessionID,
+          callID: event.id,
+          tool: event.tool,
+          note: "写工具没有路径字段，按放行处理",
+        })
+        return
+      }
+      let baseDir: string | undefined
+      try {
+        baseDir = await readSessionDirectory(ctx, sessionID)
+      } catch (cause) {
+        log({
+          event: "scope-read-failed",
+          decision: "allow",
+          sessionID,
+          callID: event.id,
+          tool: event.tool,
+          path: target,
+          note: "会话工作目录读取失败，按放行处理",
+          cause: errorText(cause),
+        })
+        return
+      }
+      if (!baseDir) {
+        log({
+          event: "scope-skipped",
+          decision: "allow",
+          sessionID,
+          callID: event.id,
+          tool: event.tool,
+          path: target,
+          note: "会话工作目录未知，相对路径无法判定，按放行处理",
+        })
+        return
+      }
+      if (pathWithinScope(target, scope, baseDir)) {
+        log({
+          event: "scope-allowed",
+          decision: "allow",
+          sessionID,
+          callID: event.id,
+          tool: event.tool,
+          path: target,
+          scope,
+        })
+        return
+      }
+      log({
+        event: "scope-denied",
+        decision: "deny",
+        sessionID,
+        callID: event.id,
+        tool: event.tool,
+        path: target,
+        scope,
+        baseDir,
+        message: SCOPE_DENY_MESSAGE,
+      })
+      if (ToolError) throw new ToolError({ message: SCOPE_DENY_MESSAGE })
+      throw new DenyError(SCOPE_DENY_MESSAGE)
+    }
+
     const before = await ctx.tool.hook("execute.before", async (event: any) => {
+      // 写入闸门先行：write/edit 按 scope 判定，其它工具（含 shell）不判定。
+      if (event?.tool && SCOPE_GUARDED_TOOLS.includes(event.tool)) {
+        await enforceWriteScope(event)
+        return
+      }
       // 快路径：无关工具立即返回，不做任何查询。
       if (event?.tool !== TOOL_NAME && event?.tool !== "question") return
       // 总开关按 root 生效：本 root 停用时直接放行，steer 登记等副作用也不发生。
@@ -1236,6 +1498,8 @@ export default {
         typeof input?.model === "string" && input.model.trim() !== "" ? input.model : undefined
       // 任何显式 input.model 都登记到本次调用：成功后写独立于旗舰的委派标记。
       const delegatedModel = normalizeModelDelegationModel(explicitModel)
+      // 本次派工声明的写入范围：落到子会话的 superagent.scope 条目。
+      const scope = normalizeScopeInput(input?.scope)
       // 派发台账：协作开启的调用才登记，回执也只对登记过的调用生效。
       ledger.begin(event.id, {
         parentID: event.sessionID,
@@ -1246,6 +1510,22 @@ export default {
         decision: "allowed",
         background: input?.background === true,
       })
+      // 任务书超长只告警不阻断：回执里提示把背景挪进附件文件。
+      const briefChars = measureBriefChars(input)
+      if (briefChars > BRIEF_WARN_CHARS) {
+        ledger.warn(
+          event.id,
+          `任务书约 ${briefChars} 字符，建议正文只留决策与指针、背景放附件文件`,
+        )
+        log({
+          event: "dispatch-brief-oversize",
+          decision: "allow",
+          callID: event.id,
+          sessionID: event.sessionID,
+          chars: briefChars,
+          limit: BRIEF_WARN_CHARS,
+        })
+      }
       let reservedFlagship: string | undefined
       let steerHeld = false
       const releaseCurrentSteer = () => {
@@ -1269,6 +1549,7 @@ export default {
           next.flagshipMarkRoot = entry.flagshipMarkRoot ?? entry.flagshipRoot
         }
         if (entry.steerMarkTarget !== undefined) next.steerMarkTarget = entry.steerMarkTarget
+        if (entry.scope !== undefined) next.scope = entry.scope
         if (Object.keys(next).length > 0) {
           next.createdAt = entry.createdAt
           pending.set(event.id, next)
@@ -1308,6 +1589,7 @@ export default {
             steerMarkTarget: steerTarget,
             delegatedModel,
             callerSessionID,
+            scope,
             createdAt: Date.now(),
           })
           holdSteer(steerTarget)
@@ -1553,6 +1835,7 @@ export default {
             createdAt: Date.now(),
             delegatedModel,
             callerSessionID,
+            scope,
             delegatedTitle:
               typeof input?.description === "string" && input.description.trim() !== ""
                 ? input.description
@@ -1914,6 +2197,40 @@ export default {
         return
       }
       try {
+        // scope 条目落到子会话：session.created 已抢先写过，这里兜底再写一次，
+        // 并留下可核查记录（条目本身 + 日志）。
+        if (entry.scope && entry.scope.length > 0) {
+          const markTarget = entry.steerMarkTarget ?? entry.steerTarget
+          const childSessionID =
+            event?.status === "completed" ? resultSessionID(event) ?? markTarget : markTarget
+          if (childSessionID) {
+            try {
+              await writeSessionScope(ctx, childSessionID, entry.scope)
+              log({
+                event: "dispatch-scope-applied",
+                decision: "allow",
+                callID: event.id,
+                childSessionID,
+                scope: entry.scope,
+              })
+            } catch (cause) {
+              log({
+                event: "dispatch-scope-failed",
+                decision: "error",
+                callID: event.id,
+                childSessionID,
+                cause: errorText(cause),
+              })
+            }
+          } else {
+            log({
+              event: "dispatch-scope-skipped",
+              decision: "allow",
+              callID: event.id,
+              note: "无子会话 ID，scope 未落盘",
+            })
+          }
+        }
         // 显式委派标记只在 status=completed 的成功调用后写（steer 失败也不写）。
         // 新建从 result.metadata.sessionID 取 child，steer 落到目标会话。
         if (!entry.flagshipModel && !entry.delegatedModel) return
@@ -2062,6 +2379,31 @@ export default {
       const entry = pending.get(callID)
       if (!entry) return
       entry.materialized = true
+      // 派工声明的写入范围随子会话一起落盘：子会话一出现就带上 scope，
+      // 写入闸门随后即可按范围判定。失败只记日志，不影响派工。
+      const childSessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
+      if (childSessionID && entry.scope && entry.scope.length > 0) {
+        try {
+          await writeSessionScope(ctx, childSessionID, entry.scope)
+          log({
+            event: "dispatch-scope-applied",
+            decision: "allow",
+            phase: "created",
+            callID,
+            childSessionID,
+            scope: entry.scope,
+          })
+        } catch (cause) {
+          log({
+            event: "dispatch-scope-failed",
+            decision: "error",
+            phase: "created",
+            callID,
+            childSessionID,
+            cause: errorText(cause),
+          })
+        }
+      }
       log({
         event: "dispatch-pending-materialized",
         decision: "allow",
@@ -2156,7 +2498,11 @@ export default {
     void resetSubscription
 
     // 超时状态探针：只探带 superagent 配置且当前 root 启用协作的家族里的子会话。
-    const probeScanner = createCtxProbeScanner(ctx, { signal: resetAbort.signal })
+    // 连续两次探针之间没有新进展就不再发同样的探针，改走 root 通知通道上报停滞。
+    const probeScanner = createCtxProbeScanner(ctx, {
+      signal: resetAbort.signal,
+      notifyStall: notifyParent,
+    })
     // 超长上下文自动压缩：同一个 5 分钟周期内逐 root 判断开关。
     const ctxScanner = createCtxContextCompactionScanner(ctx, { signal: resetAbort.signal })
     const probeTimer = startProbeTimer(async () => {
@@ -2173,6 +2519,8 @@ export default {
       count: null,
       limit: null,
       toolError: ToolError ? "Tool.Error" : "plain Error",
+      // 运行指纹：核对这次实际加载的是哪个副本、什么版本。
+      runtime: runtimeFingerprint(),
     })
 
     return async () => {

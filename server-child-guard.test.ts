@@ -1,6 +1,6 @@
 /**
  * 子代理拦截与计数/并发：F2 提问与嵌套派发拒绝（真实 setup + 假 ctx）、
- * F1 默认模型接线（a–k）、A1 在途派生与实体化、A2 抛错归还与超期回收、
+ * F1 默认模型接线（a–m）、A1 在途派生与实体化、A2 抛错归还与超期回收、
  * A3 readLimit 上溯、A4 metadata 串行读-改-写。
  */
 import { afterEach, describe, expect, test } from "bun:test"
@@ -442,6 +442,39 @@ describe("F1 默认模型接线（真实 setup，注入只进交宿主的输入�
     await withSetup(h, async () => {
       await dispatch(h, { agent: "worker", prompt: "go" }, "call-k")
       expect(h.nativeInputs[0].model).toBe("base/root")
+    })
+  })
+
+  test("(l) fixed 目标档位不在目录 variants 里 → 不注入并回执告警", async () => {
+    tempState()
+    const entries = [
+      { key: "superagent.default-policy", value: "fixed" },
+      { key: "superagent.default-model", value: "qodercn/deepseek-flash#xhigh" },
+    ]
+    const h = guarded({
+      entries: { [ROOT]: entries },
+      models: [{ providerID: "qodercn", id: "deepseek-flash", variants: [{ id: "none" }, { id: "low" }] }],
+    })
+    await withSetup(h, async () => {
+      const result = await dispatch(h, { agent: "worker", prompt: "go" }, "call-l")
+      expect(h.nativeInputs[0].model).toBeUndefined()
+      expect(result.output).toContain("未能确认可用")
+    })
+  })
+
+  test("(m) 目录项没有 variants 字段 → 仍注入（fail-open）", async () => {
+    tempState()
+    const entries = [
+      { key: "superagent.default-policy", value: "fixed" },
+      { key: "superagent.default-model", value: "qodercn/deepseek-flash#xhigh" },
+    ]
+    const h = guarded({
+      entries: { [ROOT]: entries },
+      models: [{ providerID: "qodercn", id: "deepseek-flash" }],
+    })
+    await withSetup(h, async () => {
+      await dispatch(h, { agent: "worker", prompt: "go" }, "call-m")
+      expect(h.nativeInputs[0].model).toBe("qodercn/deepseek-flash#xhigh")
     })
   })
 })

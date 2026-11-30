@@ -1,6 +1,6 @@
 /**
  * 默认模型派工的纯逻辑：从 root 指令条目读默认策略，结合每子代理策略与
- * 续跑子会话的当前模型判定注入目标，并为 fixed 目标补最低开启思考档。
+ * 续跑子会话的当前模型判定注入目标，并为 fixed 目标补按目录顺序第一个开启思考档。
  *
  * 上游是 server.ts 的派工接线（读条目、读会话、校验可用性都由它注入）；
  * 本模块只做判定，不做 I/O。
@@ -11,8 +11,14 @@ import {
   normalizeModelDelegationModel,
   sameModelDelegationModel,
 } from "./model-delegation"
-import type { ModelRef } from "./model-policy"
+import { MODEL_POLICY_METADATA_KEY, type ModelRef } from "./model-policy"
 import { DEFAULT_MODEL_KEY, DEFAULT_POLICY_KEY, asArray, isObject } from "./server-state"
+
+// 档位补齐的实现在共享模块里，TUI 与服务端派工共用同一份口径。
+export { lowThinkingVariant, withLowThinkingVariant } from "./model-variant"
+
+// 每子代理策略键只在这里定义一次，面板与服务端读同一个键。
+export { MODEL_POLICY_METADATA_KEY }
 
 /** root 默认策略：`fixed` / `inherit` / `auto`；条目缺失或缺省推断见 `readDefaultPolicy`。 */
 export type DefaultPolicy = "fixed" | "inherit" | "auto" | "unset"
@@ -20,8 +26,6 @@ export type DefaultPolicy = "fixed" | "inherit" | "auto" | "unset"
 export type DefaultPolicyState = { policy: DefaultPolicy; model?: ModelRef }
 
 /** 每子代理策略写在子会话 metadata 上，只管该子代理后续分配。 */
-export const MODEL_POLICY_METADATA_KEY = "superagent.model-policy"
-
 export type PerChildPolicy = "auto" | "inherit" | "fixed"
 
 /** 判定来源：显式委派、每子代理策略、root 策略与「目标与当前模型相同」。 */
@@ -110,29 +114,6 @@ function conclude(
   return { target, reason }
 }
 
-/** 取模型条目中按目录顺序排列的最低开启思考档；关闭思考与默认档不算。 */
-export function lowThinkingVariant(entry: unknown): string | undefined {
-  if (!isObject(entry) || !Array.isArray(entry.variants)) return undefined
-  for (const variant of entry.variants) {
-    if (!isObject(variant) || typeof variant.id !== "string") continue
-    const id = variant.id.trim()
-    const normalized = id.toLowerCase()
-    if (id && normalized !== "none" && normalized !== "default") return id
-  }
-  return undefined
-}
-
-/** fixed 默认模型未指定 variant 时，从模型目录补最低开启思考档。 */
-export function withLowThinkingVariant(target: ModelRef, listOutput: unknown): ModelRef {
-  if (target.variant !== undefined) return target
-  const match = asArray(listOutput).find(
-    (item) =>
-      item?.providerID === target.providerID && (item?.id === target.id || item?.modelID === target.id),
-  )
-  const variant = lowThinkingVariant(match)
-  return variant ? { ...target, variant } : target
-}
-
 /** 把 `ctx.model.list()` 的返回值摊成 `providerID/modelID` 集合。 */
 export function collectModelKeys(output: unknown): Set<string> {
   const items = asArray(isObject(output) && Array.isArray(output.data) ? output.data : output)
@@ -149,4 +130,43 @@ export function collectModelKeys(output: unknown): Set<string> {
 /** 目标模型是否在可用列表里；variant 不参与可用性判定。 */
 export function isModelAvailable(keys: Set<string>, ref: ModelRef): boolean {
   return keys.has(`${ref.providerID}/${ref.id}`)
+}
+
+/** 目录项的档位 id 列表；目录项没有 `variants` 字段时返回 undefined（目录不暴露档位）。 */
+function catalogVariantIds(entry: unknown): string[] | undefined {
+  if (!isObject(entry) || !("variants" in entry)) return undefined
+  const variants = entry.variants
+  if (!Array.isArray(variants)) return undefined
+  const ids: string[] = []
+  for (const variant of variants) {
+    if (!isObject(variant) || typeof variant.id !== "string") continue
+    const id = variant.id.trim()
+    if (id) ids.push(id)
+  }
+  return ids
+}
+
+/**
+ * 目标模型（含档位）是否可用：
+ * - 模型不在目录里 → 不可用（与既有 `isModelAvailable` 同口径）。
+ * - 目录项没有 `variants` 字段（目录不暴露档位）→ 只比 provider 与模型 id，放行。
+ * - 目录项有 `variants` → 目标档位必须出现在其中，否则不可用。
+ * 目标未指定档位（或只写 provider 物化出来的字面 `default`）时维持只比
+ * provider 与模型 id 的既有行为。
+ */
+export function isModelTargetAvailable(catalogOutput: unknown, ref: ModelRef): boolean {
+  const items = asArray(catalogOutput)
+  const entry = items.find(
+    (item) =>
+      isObject(item) &&
+      item.providerID === ref.providerID &&
+      (item.id === ref.id || item.modelID === ref.id),
+  )
+  if (!entry) return false
+  const target = ref.variant?.trim() ?? ""
+  // 缺省档位与字面 `default` 等价：不参与档位校验，只比 provider 与模型 id。
+  if (!target || target === "default") return true
+  const ids = catalogVariantIds(entry)
+  if (!ids) return true
+  return ids.includes(target)
 }

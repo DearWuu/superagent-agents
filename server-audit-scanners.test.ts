@@ -165,6 +165,45 @@ describe("B3 扫描器：每个忙碌周期探一次", () => {
   })
 })
 
+describe("停滞评估与探针机会解耦", () => {
+  test("同一忙碌周期不再探针，但仍逐拍评估停滞并上报一次", async () => {
+    stateDir()
+    const busy = NOW - PROBE_AFTER_MS - 1000
+    const sent: string[] = []
+    const logs: any[] = []
+    const notices: any[] = []
+    const scanner = createProbeScanner({
+      listSessions: async () => [{ id: "ses_child", busy }],
+      resolveRoot: async () => "ses_root",
+      rootIsConfigured: async () => true,
+      rootIsEnabled: async () => true,
+      sendProbe: async (sessionID) => {
+        sent.push(sessionID)
+      },
+      claim: () => true,
+      // 进展标记一直不动：每次扫描都是「无进展」。
+      readProgress: async () => 1000,
+      notifyStall: async (input) => {
+        notices.push(input)
+      },
+      log: (record) => {
+        logs.push(record)
+      },
+      now: () => NOW,
+    })
+    // 第一拍：本周期第一次探针照发。
+    expect(await scanner.scan()).toBe(1)
+    // 第二拍：同一周期不再探针，但停滞计数照常推进。
+    expect(await scanner.scan()).toBe(0)
+    // 第三拍：连续第二次无进展 → 停滞，上报 root 一次。
+    expect(await scanner.scan()).toBe(0)
+    expect(sent).toEqual(["ses_child"])
+    expect(logs.filter((row) => row.event === "stall-detected")).toHaveLength(1)
+    expect(notices).toHaveLength(1)
+    expect(notices[0].sessionID).toBe("ses_root")
+  })
+})
+
 describe("B2 配置缓存 TTL", () => {
   test("root 初始未配置；写入后推进假时钟超过 TTL，下一拍识别为已配置", async () => {
     stateDir()

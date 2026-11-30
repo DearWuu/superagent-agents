@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test"
 import {
   collectModelKeys,
   isModelAvailable,
+  isModelTargetAvailable,
   lowThinkingVariant,
   readDefaultPolicy,
   readPerChildPolicy,
@@ -209,6 +210,43 @@ describe("collectModelKeys / isModelAvailable", () => {
     const keys = collectModelKeys([{ providerID: "a", id: "b" }])
     expect(isModelAvailable(keys, { providerID: "a", id: "b", variant: "high" })).toBe(true)
     expect(isModelAvailable(keys, { providerID: "a", id: "z" })).toBe(false)
+  })
+})
+
+describe("isModelTargetAvailable", () => {
+  const catalog = [
+    { providerID: "qodercn", id: "deepseek-flash", variants: [{ id: "none" }, { id: "low" }, { id: "high" }] },
+    { providerID: "qodercn", id: "plain" },
+  ]
+
+  test("目录项没有 variants 字段：按现状放行，不误伤", () => {
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "plain", variant: "high" })).toBe(true)
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "plain" })).toBe(true)
+  })
+
+  test("目录项有 variants：目标档位必须出现在其中", () => {
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "deepseek-flash", variant: "high" })).toBe(true)
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "deepseek-flash", variant: "none" })).toBe(true)
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "deepseek-flash", variant: "xhigh" })).toBe(false)
+  })
+
+  test("variants 为空数组：没有可用档位，带档位的目标判为不可用", () => {
+    const empty = [{ providerID: "a", id: "b", variants: [] }]
+    expect(isModelTargetAvailable(empty, { providerID: "a", id: "b", variant: "low" })).toBe(false)
+    expect(isModelTargetAvailable(empty, { providerID: "a", id: "b" })).toBe(true)
+  })
+
+  test("未指定档位（缺省或字面 default）维持只比 provider 与模型 id", () => {
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "deepseek-flash" })).toBe(true)
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "deepseek-flash", variant: "default" })).toBe(true)
+    expect(isModelTargetAvailable(catalog, { providerID: "qodercn", id: "missing" })).toBe(false)
+    expect(isModelTargetAvailable(catalog, { providerID: "other", id: "deepseek-flash" })).toBe(false)
+  })
+
+  test("兼容 {data:[...]} 返回体与 modelID 字段", () => {
+    const wrapped = { data: [{ providerID: "a", modelID: "b", variants: [{ id: "low" }] }] }
+    expect(isModelTargetAvailable(wrapped, { providerID: "a", id: "b", variant: "low" })).toBe(true)
+    expect(isModelTargetAvailable(wrapped, { providerID: "a", id: "b", variant: "high" })).toBe(false)
   })
 })
 
