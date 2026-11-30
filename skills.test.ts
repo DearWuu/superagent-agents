@@ -37,7 +37,7 @@ describe("superagent skills", () => {
     expect(content).toContain("先判断是否适合 Flash")
     expect(content).toContain("默认新建并行")
     expect(content).toContain("input.sessionID")
-    for (const field of ["目标：", "范围：", "既定设计：", "关键指针：", "验收：", "歧义处理：", "交付格式："])
+    for (const field of ["目标：", "范围：", "既定设计：", "关键指针与入口清单：", "验收：", "决策边界：", "交付格式："])
       expect(content).toContain(field)
     expect(content).toContain("并行拆分与耦合合并")
     expect(content).toContain("能力升级与限额切换分离")
@@ -58,9 +58,75 @@ describe("superagent skills", () => {
     expect(content).toContain("## 1. 先判断是否适合 Flash")
     expect(content).not.toContain("## 0. 派工状态的硬约束")
     expect(content).not.toContain("派工成功只认 subagent 工具成功回执")
-    expect(content.length).toBeLessThan(2200)
+    expect(content.length).toBeLessThan(3000)
     expect(SUPERAGENT_DEFAULTS.sessionPrompt).toContain("派工成功只认 subagent 工具成功回执")
     expect(SUPERAGENT_DEFAULTS.sessionPrompt).toContain("最多做一次有界只读核实")
+  })
+
+  test("orchestration requires an entry list before dispatch and blocking grades", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain("4. 关键指针与入口清单：")
+    expect(content).toContain("附 grep 与调用链枚举出的全部入口、调用点与读取方")
+    expect(content).toContain("## 8. 设计先行：入口枚举与阻断分级")
+    expect(content).toContain("只有印象、没有检索证据的任务书不得派出")
+    expect(content).toContain("入口清单要覆盖接线点：界面入口、路由、服务、存储、配置与文档")
+    expect(content).toContain("每项工作标「阻断」或「非阻断加固」")
+    expect(content).toContain("验收只卡阻断项")
+  })
+
+  test("orchestration keeps progress in a file so a takeover never restarts", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain("## 9. 进度即文件，接管不重来")
+    expect(content).toContain("进度放在文件里而不是上下文里")
+    expect(content).toContain("子代理先读进度文件再动手，禁止重新审计已完成项")
+    expect(content).toContain("两次探针后仍无新的落盘进展")
+  })
+
+  test("orchestration boxes audit and recon work in a deliverable", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain("## 10. 审计与侦察的时间盒")
+    expect(content).toContain("审计与侦察派工必须给产出物与时间盒")
+    expect(content).toContain("没有落盘的审计视为未交付")
+    expect(content).toContain("## 11. 行为没变先核对运行副本")
+    expect(content).toContain("先核对实际加载路径、运行目录的文件版本与 reload 结果")
+  })
+
+  test("orchestration budgets both the input and the verification", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain(
+      "- 输入与验证都算预算：任务书内联从简、背景走指针，前置阅读限定行号段；验证以聚焦为主，重命令由集成统一执行。",
+    )
+    const section = content.slice(content.indexOf("## 10."), content.indexOf("## 11."))
+    expect(section).toContain("输入与验证都算预算")
+    expect(section).toContain("验证以聚焦为主")
+    expect(content.length).toBeLessThan(3000)
+  })
+
+  test("orchestration and the user docs share the input and verification budget", () => {
+    const docs = [
+      SUPERAGENT_ORCHESTRATION_SKILL.content,
+      readFileSync(path.join(import.meta.dir, "README.md"), "utf8"),
+      readFileSync(path.join(import.meta.dir, "AGENTS.md"), "utf8"),
+    ]
+    for (const content of docs) {
+      expect(content).toContain("输入与验证都算预算")
+      expect(content).toContain("任务书内联从简")
+      expect(content).toContain("前置阅读限定行号段")
+      expect(content).toContain("验证以聚焦为主")
+    }
+  })
+
+  test("orchestration and the user docs share the entry list, progress and audit rules", () => {
+    const docs = [
+      SUPERAGENT_ORCHESTRATION_SKILL.content,
+      readFileSync(path.join(import.meta.dir, "README.md"), "utf8"),
+    ]
+    for (const content of docs) {
+      expect(content).toContain("入口清单")
+      expect(content).toContain("进度落盘")
+      expect(content).toContain("时间盒")
+      expect(content).toContain("阻断")
+    }
   })
 
   test("orchestration and user docs share the parallel, resume and interrupt contract", () => {
@@ -107,13 +173,41 @@ describe("superagent skills", () => {
     expect(content).toContain("本技能的用户授权边界为准")
   })
 
-  test("orchestration routes ambiguity to a blocked report instead of asking the user", () => {
+  test("orchestration gives the subagent a decision boundary instead of the freedom to decide", () => {
     const content = SUPERAGENT_ORCHESTRATION_SKILL.content
     expect(content).toContain(
-      "歧义处理：遇到未覆盖的问题时，是置 blocked 把问题写进报告等 Superagent 续跑，还是按最小改动继续。",
+      "6. 决策边界：列出允许子代理自主决定的事项（缺省为无）；未列出的方案选型、范围扩缩、断言语义调整、依赖增减与验收口径变化，都必须先写进「待 Superagent 裁决」，不得自行决定。",
     )
+    expect(content).not.toContain("歧义处理：")
+    expect(content).not.toContain("按最小改动继续")
     expect(content).not.toContain("停下提问")
     expect(content).not.toContain("需人决定")
+  })
+
+  test("orchestration demands briefs that leave no selection to the executor", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain(
+      "- 任务书写到不需要再选型：步骤、涉及文件、命名与预期结果都给定，执行者只剩实现与验证；还要执行者自己拿主意的任务书视为不合格。",
+    )
+    const section = content.slice(content.indexOf("## 3."), content.indexOf("## 4."))
+    expect(section).toContain("决策边界：")
+    expect(section).toContain("任务书写到不需要再选型")
+  })
+
+  test("orchestration and the user docs share the decision boundary wording", () => {
+    const docs = [
+      SUPERAGENT_ORCHESTRATION_SKILL.content,
+      readFileSync(path.join(import.meta.dir, "README.md"), "utf8"),
+      readFileSync(path.join(import.meta.dir, "AGENTS.md"), "utf8"),
+    ]
+    for (const content of docs) {
+      expect(content).toContain("决策边界")
+      expect(content).toContain("待 Superagent 裁决")
+    }
+    expect(SUPERAGENT_ORCHESTRATION_SKILL.content).toContain("任务书写到不需要再选型")
+    expect(readFileSync(path.join(import.meta.dir, "README.md"), "utf8")).toContain("不需要再选型")
+    expect(readFileSync(path.join(import.meta.dir, "AGENTS.md"), "utf8")).toContain("不自行决策")
+    for (const content of docs) expect(content).not.toContain("按最小改动继续")
   })
 
   test("acceptance matches the L0-L4 contract names and depths", () => {
@@ -132,6 +226,15 @@ describe("superagent skills", () => {
     expect(content).toContain("报告详细度与验收深度相关但不是一回事")
     expect(content).toContain("报告时间取真实工具输出或通知时间")
     expect(content).toContain("取不到写「未知」")
+  })
+
+  test("acceptance requires a written audit list at L2", () => {
+    const content = SUPERAGENT_ACCEPTANCE_SKILL.content
+    expect(content).toContain(
+      "- 审计类交付：必须给出落盘清单与入口覆盖说明；只有口头结论、没有清单文件的按未交付处理。",
+    )
+    const l2 = content.slice(content.indexOf("## L2"), content.indexOf("## L3"))
+    expect(l2).toContain("审计类交付")
   })
 
   test("context covers ctx, the 300K threshold and the delete rule", () => {

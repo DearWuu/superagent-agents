@@ -9,7 +9,7 @@
  * whether the same call also counts as a flagship.
  */
 
-import type { ModelRef } from "./model-policy"
+import { normalizeModelRef, sameModelRef, type ModelRef } from "./model-policy"
 
 /** Session metadata marker written after a successful explicit-model call. */
 export const MODEL_DELEGATION_METADATA_KEY = "superagent.model-delegation"
@@ -29,37 +29,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** Accepts `provider/model#variant` or `{ providerID, id | modelID, variant? }`. */
-export function normalizeModelDelegationModel(value: unknown): ModelRef | undefined {
-  if (typeof value === "string") {
-    const text = value.trim()
-    const hash = text.lastIndexOf("#")
-    const variant = hash >= 0 ? text.slice(hash + 1) : undefined
-    const body = hash >= 0 ? text.slice(0, hash) : text
-    const slash = body.indexOf("/")
-    if (slash <= 0 || slash >= body.length - 1) return undefined
-    const providerID = body.slice(0, slash)
-    const id = body.slice(slash + 1)
-    if (!providerID || !id || variant === "") return undefined
-    return variant ? { providerID, id, variant } : { providerID, id }
-  }
-  if (!isRecord(value)) return undefined
-  const providerID = typeof value.providerID === "string" ? value.providerID.trim() : ""
-  const id = typeof value.id === "string" ? value.id.trim() : typeof value.modelID === "string" ? value.modelID.trim() : ""
-  if (!providerID || !id) return undefined
-  const variant = typeof value.variant === "string" && value.variant ? value.variant : undefined
-  return variant ? { providerID, id, variant } : { providerID, id }
-}
+/** 兼容导出名：归一化实现在 `model-policy.ts`，全仓只有这一份。 */
+export const normalizeModelDelegationModel = normalizeModelRef
 
-/** Same provider and model id, with the same variant (absence equals absence). */
-export function sameModelDelegationModel(a: unknown, b: unknown): boolean {
-  const left = normalizeModelDelegationModel(a)
-  const right = normalizeModelDelegationModel(b)
-  if (!left || !right) return false
-  // An omitted variant and a provider-materialized "default" are equivalent.
-  const variant = (model: ModelRef) => model.variant === "default" ? "" : (model.variant ?? "")
-  return left.providerID === right.providerID && left.id === right.id && variant(left) === variant(right)
-}
+/** 兼容导出名：同模型判定实现在 `model-policy.ts`，全仓只有这一份。 */
+export const sameModelDelegationModel = sameModelRef
 
 /**
  * Writes the delegation marker while keeping every other metadata key. Returns

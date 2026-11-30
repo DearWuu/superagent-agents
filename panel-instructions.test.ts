@@ -7,6 +7,7 @@ import { expect, test } from "bun:test"
 import { INSTRUCTION_KEYS, SUPERAGENT_DEFAULTS } from "./panel-defaults"
 import { createInstructionActions } from "./panel-instructions"
 import { MODEL_POLICY_METADATA_KEY } from "./model-policy"
+import { readDefaultPolicy } from "./server-default-model"
 import { defaultRootSettings } from "./session-scope"
 
 const ROOT = "root"
@@ -193,4 +194,55 @@ test("恢复默认写入 inherit 策略并清掉备用与默认模型条目", as
   expect(h.writes.some((write) => write.key === INSTRUCTION_KEYS.defaultPolicy && write.value === "inherit")).toBe(true)
   expect(h.removals).toContain(`${ROOT}:${INSTRUCTION_KEYS.defaultModel}`)
   expect(h.removals).toContain(`${ROOT}:${INSTRUCTION_KEYS.fallbackModel}`)
+})
+
+/** 条目视图：服务端按这组条目读默认策略。 */
+function entriesOf(h: ReturnType<typeof harness>) {
+  return Object.entries(h.values()).map(([key, value]) => ({ key, value }))
+}
+
+test("本地 fixed 缺模型：保留服务端默认模型条目，不删共享事实", async () => {
+  const h = harness({
+    defaultPolicy: "fixed",
+    entries: { [INSTRUCTION_KEYS.defaultModel]: "acme/old" },
+  })
+  await h.actions.initializeInstructions()
+  expect(h.removals).not.toContain(`${ROOT}:${INSTRUCTION_KEYS.defaultModel}`)
+  expect(h.values()[INSTRUCTION_KEYS.defaultModel]).toBe("acme/old")
+  // 服务端仍按条目注入。
+  expect(readDefaultPolicy(entriesOf(h))).toEqual({
+    policy: "fixed",
+    model: { providerID: "acme", id: "old" },
+  })
+})
+
+test("条目与本地策略不一致：按本地回灌，两端读到同一策略与模型", async () => {
+  // 条目 inherit / 本地 fixed
+  const fixed = harness({
+    defaultPolicy: "fixed",
+    defaultModel: { providerID: "acme", id: "flash", variant: "high" },
+    entries: {
+      [INSTRUCTION_KEYS.defaultPolicy]: "inherit",
+      [INSTRUCTION_KEYS.defaultModel]: "acme/old",
+    },
+  })
+  await fixed.actions.initializeInstructions()
+  expect(fixed.values()[INSTRUCTION_KEYS.defaultPolicy]).toBe("fixed")
+  expect(readDefaultPolicy(entriesOf(fixed))).toEqual({
+    policy: "fixed",
+    model: { providerID: "acme", id: "flash", variant: "high" },
+  })
+
+  // 条目 fixed / 本地 inherit
+  const inherit = harness({
+    defaultPolicy: "inherit",
+    entries: {
+      [INSTRUCTION_KEYS.defaultPolicy]: "fixed",
+      [INSTRUCTION_KEYS.defaultModel]: "acme/flash",
+    },
+  })
+  await inherit.actions.initializeInstructions()
+  expect(inherit.values()[INSTRUCTION_KEYS.defaultPolicy]).toBe("inherit")
+  expect(inherit.values()[INSTRUCTION_KEYS.defaultModel]).toBeUndefined()
+  expect(readDefaultPolicy(entriesOf(inherit))).toEqual({ policy: "inherit" })
 })

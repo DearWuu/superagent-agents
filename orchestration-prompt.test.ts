@@ -14,6 +14,7 @@ import {
   SUPERAGENT_DEFAULTS,
 } from "./panel-defaults"
 import { createInstructionActions } from "./panel-instructions"
+import { renderAcceptanceOnlyProtocol, renderReportOnlyProtocol, resolveOversight } from "./oversight"
 import { defaultRootSettings } from "./session-scope"
 import { SUPERAGENT_ACCEPTANCE_SKILL, SUPERAGENT_ORCHESTRATION_SKILL } from "./skills"
 
@@ -136,6 +137,42 @@ describe("编排技能与常驻提示词同口径", () => {
     expect(SUPERAGENT_ORCHESTRATION_SKILL.content).toContain("以常驻 sessionPrompt 为准")
     expect(SUPERAGENT_ORCHESTRATION_SKILL.content).not.toContain("派工成功只认 subagent 工具成功回执")
   })
+
+  test("设计决策留在 Superagent 一侧，编排技能只给子代理决策边界", () => {
+    expect(SUPERAGENT_DEFAULTS.sessionPrompt).toContain("设计方向不让 Subagent 自行决定")
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain("6. 决策边界：")
+    expect(content).toContain("不得自行决定")
+    expect(content).toContain("任务书写到不需要再选型")
+    expect(content).not.toContain("按最小改动继续")
+    expect(SUPERAGENT_DEFAULTS.assignmentPrompt).toContain("把问题与建议写进报告由 Superagent 裁决")
+    expect(SUPERAGENT_DEFAULTS.assignmentPrompt).toContain("默认只执行，不自行做方案决策")
+    expect(SUPERAGENT_DEFAULTS.assignmentPrompt).toContain("不自行落地")
+  })
+})
+
+describe("汇报提示词的输入预算与验证预算", () => {
+  test("派工时注入的汇报提示词同时带输入预算与验证预算", () => {
+    const assignment = `${renderReportOnlyProtocol(resolveOversight({}), "concise")}\n\n${SUPERAGENT_DEFAULTS.assignmentPrompt}`
+    expect(assignment).toContain("任务书正文只留决策与指针，背景、证据与审计清单放附件文件")
+    expect(assignment).toContain("前置阅读只给行号段，不要求重读全套规范")
+    expect(assignment).toContain("验证预算：默认只跑受影响文件的聚焦验证")
+    expect(assignment).toContain("全量与慢速套件由 Superagent 在集成时统一执行")
+  })
+
+  test("Superagent 验收侧不重复子代理的报告纪律", () => {
+    const acceptance = renderAcceptanceOnlyProtocol(resolveOversight({}))
+    expect(acceptance).not.toContain("验证预算：")
+    expect(acceptance).not.toContain("前置阅读只给行号段")
+    expect(acceptance).not.toContain("任务书正文只留决策与指针")
+  })
+
+  test("编排技能与汇报提示词对预算口径一致", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain("输入与验证都算预算")
+    expect(content).toContain("验证以聚焦为主")
+    expect(renderReportOnlyProtocol(resolveOversight({}))).toContain("验证预算：")
+  })
 })
 
 describe("默认 sessionPrompt 的升级机制", () => {
@@ -201,6 +238,13 @@ describe("assignment 与 task 默认提示词迁移", () => {
       await h.actions.initializeInstructions()
       expect(h.root.assignmentPrompt).toBe(SUPERAGENT_DEFAULTS.assignmentPrompt)
     }
+    // 补决策边界前的默认也必须可识别，才能升级到含决策边界的新默认。
+    expect(
+      LEGACY_ASSIGNMENT_PROMPTS.some(
+        (text) =>
+          text.includes("把问题与建议写进报告由 Superagent 裁决") && !text.includes("不自行做方案决策"),
+      ),
+    ).toBe(true)
     expect(SUPERAGENT_DEFAULTS.assignmentPrompt).toContain("不得派发子代理")
     expect(SUPERAGENT_DEFAULTS.assignmentPrompt).toContain("不得向用户提问")
     expect(SUPERAGENT_DEFAULTS.assignmentPrompt).not.toContain("需求不清先提问")

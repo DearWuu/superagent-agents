@@ -127,7 +127,8 @@ function panelHarness(options: HarnessOptions = {}) {
 
   const actions = createModelActions({
     context: context as never,
-    preferencePath: "",
+    // 原生选择器路径也会落档位偏好：偏好文件要落在真实可写的临时目录里。
+    preferencePath: path.join(process.env.XDG_STATE_HOME ?? tmpdir(), "opencode", "model.json"),
     preferences: () => ({ favorite: [], variant: {}, recent: [] }) as never,
     setPreferences: () => {},
     models: () =>
@@ -230,6 +231,7 @@ function panelHarness(options: HarnessOptions = {}) {
     childPolicyNotices,
     metadataUpdates,
     toasts,
+    policies,
   }
 }
 
@@ -327,6 +329,22 @@ describe("TUI 切换模型：直接 switchModel", () => {
       source: "explicit-subagent-delegation",
       model: flash,
     })
+  })
+
+  test("每子代理 fixed 切换失败：不写 fixed 策略、不发策略通知", async () => {
+    const h = panelHarness({
+      failSwitch: true,
+      selections: [{ kind: "choose" }, { providerID: "acme", modelID: "kong" }],
+    })
+    await h.actions.openModel(h.node as never)
+
+    expect(h.calls).toEqual(["switch:ses_child"])
+    // 失败时不写 metadata 策略，也不发策略变更通知：服务端仍按 root 默认策略注入模型。
+    expect(h.metadataUpdates).toEqual([])
+    expect(h.childPolicyNotices).toEqual([])
+    expect(h.notices).toEqual([])
+    expect(h.policies["ses_child"]).toBeUndefined()
+    expect(h.toasts.some((item) => item.includes("切换模型失败"))).toBe(true)
   })
 
   test("共享路径：运行中的直接 switchModelCore 只切一次，无中断/续跑/标记", async () => {

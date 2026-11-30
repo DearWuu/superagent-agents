@@ -62,7 +62,9 @@ const saveShot = (name: string, frame: string) => {
   writeFileSync(path.join(shots, `variant-picker-${name}.txt`), frame)
 }
 
-async function mountPicker(options: { stored?: string; onSelect?: (model: ModelInfo, variant?: string) => void } = {}) {
+async function mountPicker(
+  options: { stored?: string; onSelect?: (model: ModelInfo, variant?: string) => void; onClose?: () => void } = {},
+) {
   const commands: Command[] = []
   const picked: Array<{ model: ModelInfo; variant?: string }> = []
   const app = await testRender(
@@ -79,7 +81,7 @@ async function mountPicker(options: { stored?: string; onSelect?: (model: ModelI
           picked.push({ model, variant })
           options.onSelect?.(model, variant)
         }}
-        onClose={() => {}}
+        onClose={() => options.onClose?.()}
       />
     ),
     { width: 80, height: 40, kittyKeyboard: true },
@@ -174,6 +176,7 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
   const showCalled = Promise.withResolvers<void>()
   const instructions: Array<{ key: string; value: string | number }> = []
   const toasts: string[] = []
+  const notices: Array<{ policy: string; value?: string }> = []
   let preferences = { recent: [] as never[], favorite: [] as never[], variant: {} as Record<string, string | undefined> }
   let draft: Record<string, any> = { policies: {}, keptSubagents: {} }
 
@@ -209,7 +212,7 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
     },
     models: () => [kimi, plain] as never,
     autoModels: () => [],
-    names: () => new Map(),
+    names: () => new Map([["acme/kimi-k3", "Kimi K3"], ["acme/plain", "Plain"]]),
     updateRoot: (mutation) => {
       mutation(draft as never)
       return undefined
@@ -230,7 +233,9 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
     },
     removeInstruction: async () => undefined,
     notifyModelChange: async () => {},
-    notifyDefaultPolicy: async () => {},
+    notifyDefaultPolicy: async (input) => {
+      notices.push(input)
+    },
     notifyChildPolicy: async () => {},
   })
 
@@ -239,6 +244,7 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
     commands,
     instructions,
     toasts,
+    notices,
     preferencePath,
     draft: () => draft,
     showCalled: showCalled.promise,
@@ -288,4 +294,51 @@ test("applyDefaultModel writes the variant into the default-model entry", async 
   const entry = h.instructions.find((item) => item.key.includes("default-model"))
   expect(entry?.value).toBe("acme/kimi-k3#low")
   expect((h.draft().defaultModel as { variant?: string }).variant).toBe("low")
+})
+
+test("原生选择器路径也把档位写进偏好", async () => {
+  const h = actionHarness({ nativeSelection: { providerID: "acme", modelID: "kimi-k3", variant: "low" } })
+  const picked = await h.actions.pickModel("选择模型")
+  expect(picked?.variant).toBe("low")
+  expect((await readModelPreference(h.preferencePath)).preference.variant["acme/kimi-k3"]).toBe("low")
+})
+
+test("一级按 escape：关闭对话框，pickModel 返回 undefined", async () => {
+  let closed = 0
+  const picker = await mountPicker({ stored: "low", onClose: () => { closed += 1 } })
+  try {
+    picker.press("escape")
+    await picker.app.flush()
+    expect(closed).toBe(1)
+  } finally {
+    picker.app.renderer.destroy()
+  }
+})
+
+test("一级按 escape：选择 promise 结束，pickModel 返回 undefined", async () => {
+  const h = actionHarness({ nativePicker: false })
+  const picked = h.actions.pickModel("选择模型")
+  await h.showCalled
+  const app = await testRender(() => h.render() as never, { width: 80, height: 40, kittyKeyboard: true })
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes("选择模型"))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const press = (bind: string) => h.commands.find((command) => command.bind.split(",").includes(bind))!.run()
+    press("escape")
+    await app.flush()
+    expect(await picked).toBeUndefined()
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("默认模型的回传文案带上档位", async () => {
+  const h = actionHarness({
+    dialogSelection: { kind: "choose" },
+    nativeSelection: { providerID: "acme", modelID: "kimi-k3", variant: "low" },
+  })
+  await h.actions.openDefaults()
+  expect(h.notices.at(-1)).toEqual({ policy: "fixed", value: "Kimi K3#low" })
+  expect(h.toasts.at(-1)).toContain("Kimi K3#low")
 })

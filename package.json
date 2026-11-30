@@ -35,6 +35,7 @@
     "flagship-admission.ts",
     "critic.ts",
     "model-policy.ts",
+    "model-variant.ts",
     "model-delegation.ts",
     "oversight.ts",
     "run-duration.ts",

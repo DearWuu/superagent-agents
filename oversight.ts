@@ -217,16 +217,28 @@ const REPORT_HEADER_LINES = [
 const HEARTBEAT_LINE =
   "长任务心跳：预计超 10 分钟的任务，每约 10 分钟用一行进度（当前步骤/已完成/剩余）向 Superagent 简报一次，完整报告仍按协议交付；简报会结束当前回合，之后收到 Superagent 的续跑或[状态探针]时先一行报状态再立刻继续剩余工作，不得停在简报。"
 
+/** 进度落盘纪律：进度只认进度文件，不认上下文里的记忆。 */
+const PROGRESS_LINE =
+  "进度落盘：任务书指定的进度文件（缺省即最终报告路径）是进度的唯一事实来源；每完成一步立刻追加步骤、改动 path:行号、已跑命令与结果、下一步；工具中断或会话被接管时先读它再继续，不凭记忆重读已完成的审计。"
+
+/** 决策边界：子代理默认只执行，方案决策留给 Superagent。 */
+const DECISION_LINE =
+  "决策边界：默认只执行，不做方案决策。需要选型的接口/命名/结构、范围扩缩、修改既有断言语义、增减依赖、变更验收标准、任务书未覆盖的新问题，都先写进进度文件与报告的「待 Superagent 裁决」，该争议点不要自行落地；无争议的剩余步骤继续执行，全部剩余都涉争议才结束回合并置 blocked，由 Superagent 裁决后续跑。"
+
 /** Subagent-to-Superagent communication boundary; applies to every level. */
 const COMMUNICATION_LINE =
   "沟通边界：你是 Subagent，只向 Superagent 汇报。不得用 question 等任何方式向用户提问（会被拒绝）；不得派发子代理；工具调用报错就按报错修正参数后重试，连续失败把报错原文写进报告并置 blocked，不得据此断言工具不可用。"
 
 /** Inline budgets; anything longer travels as a pointer, not as inline text. */
-const BUDGET_LINE = `预算（内联+指针）：派工任务书内联上限 ${TASK_BRIEF_INLINE_LIMIT} 字，超出部分放文件/消息并在任务书里给指针；报告中单条命令输出内联上限 ${COMMAND_OUTPUT_INLINE_LIMIT} 字，超出给 path:行号 或日志文件指针，不整段粘贴。`
+const BUDGET_LINE = `预算（内联+指针）：派工任务书内联上限 ${TASK_BRIEF_INLINE_LIMIT} 字，超出部分放文件/消息并在任务书里给指针；报告中单条命令输出内联上限 ${COMMAND_OUTPUT_INLINE_LIMIT} 字，超出给 path:行号 或日志文件指针，不整段粘贴。任务书正文只留决策与指针，背景、证据与审计清单放附件文件；前置阅读只给行号段，不要求重读全套规范。`
+
+/** 验证预算：默认跑聚焦验证，重命令留给集成统一执行。 */
+const VERIFY_LINE =
+  "验证预算：默认只跑受影响文件的聚焦验证；类型检查与全量测试在交付前各跑一次，慢速套件（如每文件一个进程的 DOM 测试）只跑受影响文件并先探耗时；全量与慢速套件由 Superagent 在集成时统一执行，同一 root 不并行跑重命令。"
 
 /** Reading discipline while the Subagent works; applies to every level. */
 const CONTEXT_DISCIPLINE_LINE =
-  "上下文纪律（工作过程）：读文件先 grep 定位、再读 path:行号 片段，不整文件粘贴；命令输出超 600 字写日志文件，上下文只留结论+指针；不重复读已读内容；接近上下文窗口时先交一页交接再继续，不硬撑到 compact。"
+  "上下文纪律（工作过程）：读文件先 grep 定位、再读 path:行号 片段，不整文件粘贴；命令输出超 600 字写日志文件，上下文只留结论+指针；不重复读已读内容；接近上下文窗口时先交一页交接再继续，不硬撑到 compact。检索用 grep/glob 工具而非 shell 命令，输出超阈值一律落盘。"
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 
@@ -246,7 +258,11 @@ export function oversightLevelForPin(value: number): OversightLevel {
   return oversightLevel(value)
 }
 
-export function modelKey(model: Pick<OversightModel, "providerID" | "id">) {
+/**
+ * 监管 pin 的模型键：按模型不按档位，同一模型的不同思考档位共用一个 pin。
+ * 全仓只有 `model-policy.ts` 的 `modelKey` 带档位，两种键不混用。
+ */
+export function pinModelKey(model: Pick<OversightModel, "providerID" | "id">) {
   return `${model.providerID}/${model.id}`
 }
 
@@ -320,7 +336,7 @@ export function resolveOversight(input: ResolveOversightInput = {}): OversightCo
     input.rootSessionID && input.rootSessionID !== input.sessionID
       ? input.pins?.sessions?.[input.rootSessionID]
       : undefined
-  const modelPin = input.model ? input.pins?.models?.[modelKey(input.model)] : undefined
+  const modelPin = input.model ? input.pins?.models?.[pinModelKey(input.model)] : undefined
   const pin = sessionPin ?? rootPin ?? modelPin ?? input.pins?.global
   const level = pin === undefined ? DEFAULT_OVERSIGHT_LEVEL : oversightLevelForPin(pin)
   const source: OversightSource = pin === undefined ? "default" : "pin"
@@ -357,6 +373,9 @@ export function renderReportOnlyProtocol(contract: OversightContract, reportStyl
     `[报告协议 ${oversightLabel(contract)} · ${contract.name} · ${reportStyle === "concise" ? "简洁" : "详细"}]`,
     contract.cadence,
     HEARTBEAT_LINE,
+    PROGRESS_LINE,
+    DECISION_LINE,
+    VERIFY_LINE,
     REPORT_HEADER_INTRO,
     ...REPORT_HEADER_LINES,
     ...reportSections(contract, reportStyle).map((section) => `- ${section}`),

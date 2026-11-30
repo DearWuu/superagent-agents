@@ -7,6 +7,8 @@
  * definition.
  */
 
+import { normalizeModelRef, sameModelRef } from "./model-policy"
+
 /** A fresh root starts with no flagship budget; users may raise it (0..20). */
 export const DEFAULT_MAX_FLAGSHIP_SUBAGENTS = 0
 export const MIN_MAX_FLAGSHIP_SUBAGENTS = 0
@@ -21,47 +23,18 @@ export const FLAGSHIP_METADATA_KEY = "superagent.flagship"
  */
 export const FLAGSHIP_MARKER_SOURCE = "explicit-subagent-delegation"
 
-export type ModelRef = {
-  providerID: string
-  id: string
-  variant?: string
-}
+/** Model references share one definition with the rest of the plugin. */
+export type { ModelRef } from "./model-policy"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** Accepts `provider/model#variant` or `{ providerID, id | modelID, variant? }`. */
-export function normalizeFlagshipModel(value: unknown): ModelRef | undefined {
-  if (typeof value === "string") {
-    const text = value.trim()
-    const hash = text.lastIndexOf("#")
-    const variant = hash >= 0 ? text.slice(hash + 1) : undefined
-    const body = hash >= 0 ? text.slice(0, hash) : text
-    const slash = body.indexOf("/")
-    if (slash <= 0 || slash >= body.length - 1) return undefined
-    const providerID = body.slice(0, slash)
-    const id = body.slice(slash + 1)
-    if (!providerID || !id || variant === "") return undefined
-    return variant ? { providerID, id, variant } : { providerID, id }
-  }
-  if (!isRecord(value)) return undefined
-  const providerID = typeof value.providerID === "string" ? value.providerID.trim() : ""
-  const id = typeof value.id === "string" ? value.id.trim() : typeof value.modelID === "string" ? value.modelID.trim() : ""
-  if (!providerID || !id) return undefined
-  const variant = typeof value.variant === "string" && value.variant ? value.variant : undefined
-  return variant ? { providerID, id, variant } : { providerID, id }
-}
+/** 兼容导出名：归一化实现在 `model-policy.ts`，全仓只有这一份。 */
+export const normalizeFlagshipModel = normalizeModelRef
 
-/** Same provider and model id, with the same variant (absence equals absence). */
-export function sameFlagshipModel(a: unknown, b: unknown): boolean {
-  const left = normalizeFlagshipModel(a)
-  const right = normalizeFlagshipModel(b)
-  if (!left || !right) return false
-  // An omitted variant and a provider-materialized "default" are equivalent.
-  const variant = (model: ModelRef) => model.variant === "default" ? "" : (model.variant ?? "")
-  return left.providerID === right.providerID && left.id === right.id && variant(left) === variant(right)
-}
+/** 兼容导出名：同模型判定实现在 `model-policy.ts`，全仓只有这一份。 */
+export const sameFlagshipModel = sameModelRef
 
 /** Unknown or malformed model references are never counted as definite flagships. */
 export function isFlagshipModel(candidate: unknown, root: unknown): boolean {

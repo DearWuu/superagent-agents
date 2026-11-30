@@ -849,6 +849,10 @@ describe("createProbeScanner", () => {
 
   const longRunning: ProbeCandidate = { id: "ses_child", busy: NOW - PROBE_AFTER_MS - 1000 }
 
+  test("探针正文要求先落盘再继续执行", () => {
+    expect(PROBE_TEXT).toContain("若本轮还没有落盘改动，先把已确认发现与下一步写进进度文件，再继续执行。")
+  })
+
   test("扫描到超时会话时发 steer 探针，每会话只发一次", async () => {
     const { scanner, sent, logs } = harness([longRunning])
     expect(await scanner.scan()).toBe(1)

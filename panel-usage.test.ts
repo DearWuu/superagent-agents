@@ -158,6 +158,8 @@ describe("SUPERAGENT_DEFAULTS 提示词", () => {
     expect(assignment).toContain("按任务书执行，不扩大范围")
     expect(assignment).toContain("需求不清不得向用户提问")
     expect(assignment).toContain("把问题与建议写进报告由 Superagent 裁决")
+    expect(assignment).toContain("默认只执行，不自行做方案决策")
+    expect(assignment).toContain("不自行落地")
     expect(assignment).toContain("不得派发子代理")
     expect(assignment).toContain("遇到能力升级先报告")
     expect(assignment).not.toContain("需求不清先提问")

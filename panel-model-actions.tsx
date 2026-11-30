@@ -8,7 +8,8 @@
 
 import type { Plugin } from "@opencode/plugin/tui"
 import type { AgentNode } from "./agent-tree"
-import { modelKey, sameModel, writeChildModelPolicy, type ModelRef } from "./model-policy"
+import { sameModel, writeChildModelPolicy, type ModelRef } from "./model-policy"
+import { modelLabel, withLowThinkingVariant } from "./model-variant"
 import { pickFlagshipOverflow } from "./flagship"
 import { ModelPicker } from "./model-picker"
 import { INSTRUCTION_KEYS } from "./panel-defaults"
@@ -132,8 +133,13 @@ export function createModelActions(deps: {
       const selected = await native({ title })
       if (!selected) return
       const info = models().find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
+      const model =
+        info ?? ({ providerID: selected.providerID, id: selected.modelID, name: selected.modelID } as ModelInfo)
+      // 原生选择器同样要落档位偏好：自绘界面的 `#档位` 标记与二级默认高亮取的就是它。
+      await loadPreferences()
+      await rememberVariant(model, selected.variant)
       return {
-        model: info ?? ({ providerID: selected.providerID, id: selected.modelID, name: selected.modelID } as ModelInfo),
+        model,
         providerID: selected.providerID,
         id: selected.modelID,
         variant: selected.variant,
@@ -199,7 +205,7 @@ export function createModelActions(deps: {
       `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`,
     )
     await rememberRecent(model)
-    const label = model.name || model.id
+    const label = modelLabel({ providerID: model.providerID, id: model.id, ...(variant ? { variant } : {}) }, names())
     context.ui.toast.show({
       message: `子代理默认模型已设为 ${label}，正在应用到普通子代理（显式委派除外）。`,
     })
@@ -316,8 +322,15 @@ export function createModelActions(deps: {
   async function convergeFlagships(keep: number): Promise<FlagshipConvergeResult> {
     const scoped = root()
     const policy = scoped.defaultPolicy ?? "inherit"
+    // fixed 目标与服务端派工同口径：条目没写档位时按目录顺序补第一个开启思考档。
     const target =
-      policy === "fixed" ? scoped.defaultModel : policy === "inherit" ? tree()?.model?.actual : undefined
+      policy === "fixed"
+        ? scoped.defaultModel
+          ? withLowThinkingVariant(scoped.defaultModel, models())
+          : undefined
+        : policy === "inherit"
+          ? tree()?.model?.actual
+          : undefined
     const candidates = (tree()?.children ?? []).flatMap((node) => {
       if (!node.sessionID) return []
       const stored = context.data.session.get(node.sessionID)
@@ -341,7 +354,8 @@ export function createModelActions(deps: {
         failures: [],
       }
     }
-    if (!models().some((item) => sameModel(item, target))) {
+    // 可用性只比 provider 与模型 id：档位不算可用性，与服务端 isModelAvailable 同口径。
+    if (!models().some((item) => item.providerID === target.providerID && item.id === target.id)) {
       return { target, reason: "unavailable-target", switched: 0, skipped: overflow.length, failures: [] }
     }
     let switched = 0
@@ -429,7 +443,7 @@ export function createModelActions(deps: {
       })
       await writeChildModelPolicy(context, node.sessionID!, "inherit")
       const parent = tree()?.model?.actual
-      const label = parent ? (names().get(modelKey(parent)) ?? parent.id) : "跟随会话"
+      const label = parent ? modelLabel(parent, names()) : "跟随会话"
       const outcome =
         parent && node.sessionID
           ? await applyModelSwitch(
@@ -457,15 +471,20 @@ export function createModelActions(deps: {
       ...(picked.variant ? { variant: picked.variant } : {}),
     }
     const oversight = oversightFor(node.sessionID!)
+    const label = modelLabel(modelRef, names())
+    const outcome = await applyModelSwitch(node.sessionID!, modelRef, label)
+    if (outcome.error) {
+      // 切换失败：不写 fixed 策略、不发策略通知。服务端仍按 root 默认策略注入模型，
+      // 否则该子代理会被当成「用户已钉死模型」而静默留在旧模型上。
+      return
+    }
     await updateRoot((draft) => {
       draft.policies = { ...draft.policies, [node.sessionID!]: "fixed" }
     })
     await writeChildModelPolicy(context, node.sessionID!, "fixed")
-    const label = picked.model.name || picked.model.id
-    const outcome = await applyModelSwitch(node.sessionID!, modelRef, label)
     await notifyChildPolicy({ childID: node.sessionID!, childTitle: node.title, policy: "fixed" })
     // 只有模型真的切成功才通知；失败不通知。
-    if (!outcome.error) await notifyModelChange({ childID: node.sessionID, childTitle: node.title, value: label })
+    await notifyModelChange({ childID: node.sessionID, childTitle: node.title, value: label })
     await rememberRecent(picked.model)
     void appendOversightEvent("model.changed", {
       rootSessionID: rootSessionID(),

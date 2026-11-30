@@ -9,6 +9,7 @@ import {
   type FlatNode,
 } from "./agent-tree"
 import { modelKey, sameModel, type ModelRef } from "./model-policy"
+import { modelLabel, withLowThinkingVariant } from "./model-variant"
 import {
   OVERSIGHT_LEVEL_NAMES,
   oversightLabel,
@@ -36,7 +37,7 @@ import {
   countFlagshipSubagents,
   effectiveFlagshipLimit,
 } from "./flagship"
-import { isExplicitModelDelegation } from "./model-delegation"
+import { isExplicitModelDelegation, normalizeModelDelegationModel } from "./model-delegation"
 import { isCriticSession } from "./critic"
 import { pickerKey, type PickerGroup } from "./model-picker"
 import { AgentPanelView } from "./panel-view"
@@ -397,21 +398,25 @@ export function SidebarAgents(props: {
   const names = createMemo(() => {
     const map = new Map<string, string>()
     for (const model of models()) {
-      map.set(modelKey(model), model.name || model.id)
-      map.set(`${model.providerID}/${model.id}`, model.name || model.id)
+      const name = model.name || model.id
+      map.set(modelKey(model), name)
+      map.set(`${model.providerID}/${model.id}`, name)
+      // 档位是选择的一部分：带档位的键也登记，档位本身由 modelLabel 补在名字后面。
+      for (const variant of model.variants ?? []) {
+        if (typeof variant.id !== "string" || !variant.id.trim()) continue
+        map.set(`${model.providerID}/${model.id}#${variant.id.trim()}`, name)
+      }
     }
     for (const model of autoModels()) if (!map.has(modelKey(model))) map.set(modelKey(model), modelKey(model))
     return map
   })
 
-  /** A `providerID/modelID` entry rendered with the catalog name when known. */
+  /** A `providerID/modelID[#variant]` entry rendered with the catalog name and variant. */
   const modelEntryLabel = (entryKey: string) => {
     const value = instructionText(entryKey)
-    const slash = value.indexOf("/")
-    if (slash <= 0) return value
-    const providerID = value.slice(0, slash)
-    const id = value.slice(slash + 1)
-    return names().get(`${providerID}/${id}`) ?? names().get(modelKey({ providerID, id })) ?? id
+    const ref = normalizeModelDelegationModel(value)
+    if (!ref) return value
+    return modelLabel(ref, names())
   }
   const fallbackEnabled = createMemo(() => {
     const value = instructionText(INSTRUCTION_KEYS.fallbackEnabled)
@@ -689,9 +694,13 @@ export function SidebarAgents(props: {
     // The tree must be known before a batch runs: the inherit target resolves
     // from the root's current model.
     if (!rootModelRef) return
+    // fixed 默认模型条目没写档位时按模型目录补最低开启思考档：与服务端派工注入
+    // 同口径，已有子代理的切换结果必须与新派工落在同一个模型上。
     const target =
       scoped.defaultPolicy === "fixed"
         ? scoped.defaultModel
+          ? withLowThinkingVariant(scoped.defaultModel, models())
+          : undefined
         : scoped.defaultPolicy === "inherit"
           ? rootModelRef
           : undefined
@@ -790,7 +799,7 @@ export function SidebarAgents(props: {
         !isCriticSession(item) &&
         !isExplicitModelDelegation(item),
     )
-    const label = names().get(modelKey(target)) ?? target.id
+    const label = modelLabel(target, names())
     if (targets.length === 0) return
     // 默认模型批量同步不是显式旗舰委派：目标与 root 同模型也不做旗舰预检、
     // 不占旗舰名额（旗舰身份只认显式委派的 marker）。
@@ -963,14 +972,14 @@ export function SidebarAgents(props: {
     },
   })
 
-  /** 默认模型的读法：模型名，或"跟随会话"、"自动"。 */
+  /** 默认模型的读法：模型名（含 `#档位`），或"跟随会话"、"自动"。 */
   const defaultModelName = createMemo(() => {
     const scoped = root()
     if (scoped.defaultPolicy === "auto") return "自动"
     if (scoped.defaultPolicy === "inherit") return "跟随会话"
     const model = scoped.defaultModel
     if (!model) return "跟随会话"
-    return names().get(modelKey(model)) ?? model.id
+    return modelLabel(model, names())
   })
 
   /** 头部第一行：默认模型。监管等级另起一行，不挂在模型后面。 */
@@ -1080,7 +1089,7 @@ export function SidebarAgents(props: {
     if (result.reason === "missing-target") return `未找到子代理默认模型，${result.skipped} 个超额旗舰未切换。`
     if (result.reason === "unavailable-target") return `子代理默认模型不可用，${result.skipped} 个超额旗舰未切换。`
     if (result.switched === 0 && result.skipped === 0) return "现有旗舰未超出新上限。"
-    const label = result.target ? (names().get(modelKey(result.target)) ?? result.target.id) : "默认模型"
+    const label = result.target ? modelLabel(result.target, names()) : "默认模型"
     const skipped =
       result.skipped > 0
         ? `，跳过 ${result.skipped} 个${result.failures[0] ? `（${summarize(result.failures[0])}）` : ""}`

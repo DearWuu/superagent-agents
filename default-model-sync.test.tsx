@@ -4,13 +4,15 @@ import { RGBA } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import { createStore, produce } from "solid-js/store"
 import { createSignal } from "solid-js"
-import { mkdtempSync } from "node:fs"
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
 mock.module("@opencode/plugin/tui", () => ({ Plugin: { define: (value: unknown) => value } }))
 const { SidebarAgents } = await import("./index")
 const { sameModel } = await import("./model-policy")
+// 服务端派工注入用的是同一份补档实现（server-default-model.ts 再导出共享模块）。
+const { withLowThinkingVariant } = await import("./server-default-model")
 
 const color = (value: number) => RGBA.fromInts(value, value, value)
 
@@ -76,6 +78,8 @@ function harness(options?: {
   switchDelayFor?: Record<string, number>
   /** Extra roots besides `root`; each gets its own settings entry and collab switch. */
   rootIDs?: string[]
+  /** 模型目录；默认用文件顶部的 models。 */
+  catalog?: Array<{ providerID: string; id: string; name?: string; variants?: Array<{ id: string }> }>
 }) {
   const rootIDs = ["root", ...(options?.rootIDs ?? [])]
   // 每个夹具复制一份会话：switchModel 会改写会话模型，共享数组会让后续用例
@@ -162,7 +166,7 @@ function harness(options?: {
         status: (id: string) => (byId.get(id)?.time?.busy ? "running" : "idle"),
         message: { list: () => [] },
       },
-      location: { model: { list: () => models }, provider: { list: () => [] } },
+      location: { model: { list: () => options?.catalog ?? models }, provider: { list: () => [] } },
     },
     client: {
       experimental: {
@@ -802,6 +806,51 @@ test("同一 root 同步中来了新目标：本轮结束后接续最新", async
     )
     expect(h.context.data.session.get("a")!.model).toEqual(qoderNext)
     expect(h.context.data.session.get("b")!.model).toEqual(qoderNext)
+  } finally {
+    h.app.renderer.destroy()
+  }
+})
+
+test("fixed 默认未指定档位：TUI 切换与服务端注入落到同一个模型", async () => {
+  const catalog = [
+    { providerID: "p", id: "root", name: "Root Model" },
+    { providerID: "p", id: "flash", name: "Flash", variants: [{ id: "none" }, { id: "low" }] },
+    { providerID: "p", id: "root-next", name: "Root Next" },
+  ]
+  const h = await render({
+    sessions: threeChildren,
+    catalog,
+    defaultPolicy: "fixed",
+    defaultModel: nextModel,
+    defaultSetAt: 1000,
+  })
+  try {
+    await h.app.flush()
+    // 用户把默认模型改成没有档位的模型：面板按目录补最低开启思考档。
+    h.setDefaultModel(flash)
+    await h.app.waitFor(() => h.switched.length >= 2)
+    expect(h.switched[0]!.model).toEqual({ providerID: "p", id: "flash", variant: "low" })
+    // 服务端派工注入的是同一个模型字符串：同一策略不再有两个实际模型。
+    expect(h.switched[0]!.model).toEqual(withLowThinkingVariant(flash, catalog))
+  } finally {
+    h.app.renderer.destroy()
+  }
+})
+
+test("面板默认模型行显示档位", async () => {
+  const h = await render({
+    sessions: threeChildren,
+    defaultPolicy: "fixed",
+    defaultModel: { providerID: "p", id: "flash", variant: "low" },
+    defaultSetAt: 1000,
+  })
+  try {
+    await h.app.flush()
+    const frame = h.app.captureCharFrame()
+    expect(frame).toMatch(/默认模型\s+Flash#low/)
+    const shots = "/tmp/opencode/sa-audit"
+    mkdirSync(shots, { recursive: true })
+    writeFileSync(path.join(shots, "panel-variant-default.txt"), frame)
   } finally {
     h.app.renderer.destroy()
   }

@@ -4,6 +4,51 @@ export type ModelRef = {
   variant?: string
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 归一化模型引用：接受 `provider/model#variant` 或 `{ providerID, id | modelID, variant? }`。
+ * 全仓唯一的实现，委派标记、旗舰身份与派工判定都调用这一份口径。
+ */
+export function normalizeModelRef(value: unknown): ModelRef | undefined {
+  if (typeof value === "string") {
+    const text = value.trim()
+    const hash = text.lastIndexOf("#")
+    const variant = hash >= 0 ? text.slice(hash + 1) : undefined
+    const body = hash >= 0 ? text.slice(0, hash) : text
+    const slash = body.indexOf("/")
+    if (slash <= 0 || slash >= body.length - 1) return undefined
+    const providerID = body.slice(0, slash)
+    const id = body.slice(slash + 1)
+    if (!providerID || !id || variant === "") return undefined
+    return variant ? { providerID, id, variant } : { providerID, id }
+  }
+  if (!isRecord(value)) return undefined
+  const providerID = typeof value.providerID === "string" ? value.providerID.trim() : ""
+  const id = typeof value.id === "string" ? value.id.trim() : typeof value.modelID === "string" ? value.modelID.trim() : ""
+  if (!providerID || !id) return undefined
+  const variant = typeof value.variant === "string" && value.variant ? value.variant : undefined
+  return variant ? { providerID, id, variant } : { providerID, id }
+}
+
+/**
+ * 同模型判定：provider 与模型 id 相同，且档位等价。
+ * 缺省档位与 provider 物化出来的字面 `default` 视为同一档。
+ */
+export function sameModelRef(a: unknown, b: unknown): boolean {
+  const left = normalizeModelRef(a)
+  const right = normalizeModelRef(b)
+  if (!left || !right) return false
+  return left.providerID === right.providerID && left.id === right.id && variantKey(left) === variantKey(right)
+}
+
+/** 档位等价口径：缺省与 provider 物化出来的字面 `default` 视作同一档。 */
+export function variantKey(model: ModelRef): string {
+  return model.variant === "default" ? "" : (model.variant ?? "")
+}
+
 /** 子会话 metadata 里的每子代理模型策略键；服务端 `server-default-model.ts` 读取同一个键。 */
 export const MODEL_POLICY_METADATA_KEY = "superagent.model-policy"
 
@@ -83,12 +128,8 @@ export function modelKey(model: ModelRef) {
   return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
 }
 
-export function sameModel(a: ModelRef, b: ModelRef) {
-  // Providers may materialize an omitted variant as the literal "default".
-  // Treat both forms as the same selection so reloads never re-switch a session.
-  const variant = (model: ModelRef) => model.variant === "default" ? "" : (model.variant ?? "")
-  return a.providerID === b.providerID && a.id === b.id && variant(a) === variant(b)
-}
+/** 同模型判定；实现见 `sameModelRef`，此名保留兼容旧调用方。 */
+export const sameModel = sameModelRef
 
 export function uniqueModels(models: readonly ModelRef[]): ModelRef[] {
   const seen = new Set<string>()

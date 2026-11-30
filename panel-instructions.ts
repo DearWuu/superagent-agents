@@ -229,14 +229,16 @@ export function createInstructionActions(deps: {
   }
 
   /**
-   * 面板初始化时对账 root 的默认模型策略：策略条目缺失时补写本地策略，
-   * fixed 的模型条目与本地目标对齐，非 fixed 移除模型条目；每个子代理的
-   * 策略元数据缺失时 best-effort 补写，供服务端派工时读取。
+   * 面板初始化时对账 root 的默认模型策略：策略条目以本地策略为准回灌（缺失或
+   * 不一致都写回），模型条目只在策略明确不是 fixed 时移除——本地 fixed 但缺
+   * defaultModel 时保留服务端条目，不把共享事实删掉；fixed 的模型条目与本地
+   * 目标对齐。每个子代理的策略元数据缺失时 best-effort 补写，供服务端派工时读取。
    */
   async function ensureDefaultPolicyEntry(sessionID: string) {
     const scoped = root()
     const policy = scoped.defaultPolicy ?? "inherit"
-    if (instructionValue(INSTRUCTION_KEYS.defaultPolicy) === undefined) {
+    const entryPolicy = instructionText(INSTRUCTION_KEYS.defaultPolicy).trim().toLowerCase()
+    if (entryPolicy !== policy) {
       await putInstruction(INSTRUCTION_KEYS.defaultPolicy, policy, sessionID)
     }
     if (rootSessionID() !== sessionID) return
@@ -246,9 +248,12 @@ export function createInstructionActions(deps: {
       if (instructionText(INSTRUCTION_KEYS.defaultModel) !== expected) {
         await putInstruction(INSTRUCTION_KEYS.defaultModel, expected, sessionID)
       }
-    } else if (instructionPresent(INSTRUCTION_KEYS.defaultModel)) {
+    } else if (policy !== "fixed" && instructionPresent(INSTRUCTION_KEYS.defaultModel)) {
+      // 策略不是 fixed（inherit/auto）：模型条目没有意义，移除。
       await removeInstruction(INSTRUCTION_KEYS.defaultModel, sessionID)
     }
+    // 策略是 fixed 但本地缺模型：上面两个分支都不动条目，服务端仍按条目注入；
+    // 本地缺模型只说明面板这边没有目标，不构成删除共享事实的理由。
     if (rootSessionID() !== sessionID) return
     for (const [childID, childPolicy] of Object.entries(scoped.policies ?? {})) {
       const child = context.data.session.get(childID)

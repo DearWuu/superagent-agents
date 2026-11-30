@@ -87,6 +87,54 @@ describe("subagent reporting boundary", () => {
     }
   })
 
+  test("every level keeps progress in the task brief's progress file", () => {
+    for (const level of [0, 1, 2, 3, 4] as const) {
+      const text = renderReportOnlyProtocol(pinned(level), "detailed")
+      expect(text).toContain(
+        "进度落盘：任务书指定的进度文件（缺省即最终报告路径）是进度的唯一事实来源",
+      )
+      expect(text).toContain("每完成一步立刻追加步骤、改动 path:行号、已跑命令与结果、下一步")
+      expect(text).toContain("工具中断或会话被接管时先读它再继续")
+    }
+  })
+
+  test("every level carries the decision boundary line", () => {
+    for (const level of [0, 1, 2, 3, 4] as const) {
+      const text = renderReportOnlyProtocol(pinned(level), "detailed")
+      expect(text).toContain("决策边界：默认只执行，不做方案决策")
+      expect(text).toContain("都先写进进度文件与报告的「待 Superagent 裁决」")
+      expect(text).toContain("该争议点不要自行落地")
+      expect(text).toContain("无争议的剩余步骤继续执行")
+      expect(text).toContain("全部剩余都涉争议才结束回合并置 blocked，由 Superagent 裁决后续跑")
+    }
+  })
+
+  test("the decision boundary follows the progress line in the report protocol", () => {
+    const text = renderReportOnlyProtocol(resolveOversight({}))
+    expect(text.indexOf("决策边界：")).toBeGreaterThan(text.indexOf("进度落盘："))
+    expect(text.indexOf("决策边界：")).toBeLessThan(text.indexOf("报告头部固定三行"))
+  })
+
+  test("every level carries the input budget and the verification budget", () => {
+    for (const level of [0, 1, 2, 3, 4] as const) {
+      const text = renderReportOnlyProtocol(pinned(level), "detailed")
+      expect(text).toContain("任务书正文只留决策与指针，背景、证据与审计清单放附件文件")
+      expect(text).toContain("前置阅读只给行号段，不要求重读全套规范")
+      expect(text).toContain("验证预算：默认只跑受影响文件的聚焦验证")
+      expect(text).toContain("类型检查与全量测试在交付前各跑一次")
+      expect(text).toContain("慢速套件（如每文件一个进程的 DOM 测试）只跑受影响文件并先探耗时")
+      expect(text).toContain("全量与慢速套件由 Superagent 在集成时统一执行")
+      expect(text).toContain("同一 root 不并行跑重命令")
+      expect(text).toContain("检索用 grep/glob 工具而非 shell 命令，输出超阈值一律落盘")
+    }
+  })
+
+  test("the verification budget follows the decision boundary line", () => {
+    const text = renderReportOnlyProtocol(resolveOversight({}))
+    expect(text.indexOf("验证预算：")).toBeGreaterThan(text.indexOf("决策边界："))
+    expect(text.indexOf("验证预算：")).toBeLessThan(text.indexOf("报告头部固定三行"))
+  })
+
   test("acceptance tells the Superagent to rule on blocked reports", () => {
     for (const level of [0, 1, 2, 3, 4] as const) {
       expect(renderAcceptanceOnlyProtocol(pinned(level))).toContain(
@@ -121,6 +169,8 @@ describe("report and acceptance protocol separation", () => {
     expect(text).not.toContain("改动：文件清单")
     expect(text).not.toContain("预算（内联+指针）")
     expect(text).not.toContain("上下文纪律")
+    expect(text).not.toContain("决策边界：")
+    expect(text).not.toContain("验证预算：")
   })
 
   test("concise removes process sections while detailed retains them", () => {

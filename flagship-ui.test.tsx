@@ -628,6 +628,36 @@ test("lowering the flagship cap switches the oldest overflow to the fixed defaul
   }
 })
 
+test("默认模型带档位时仍能降额切到默认模型（可用性不比档位）", async () => {
+  const h = await render({
+    sessions: [
+      { id: "root", title: "root", agent: "build", model: rootModel, time: { created: 1, updated: 500 } },
+      flagshipSession("f1", 2),
+      flagshipSession("f2", 3),
+    ],
+    instructions: { "superagent.max-flagship-subagents": 2 },
+    maxSubagents: 10,
+    defaultPolicy: "fixed",
+    defaultModel: { ...flash, variant: "high" },
+    selections: [{ kind: "maxFlagshipSubagents" }],
+    prompts: ["1"],
+  })
+  try {
+    await h.app.flush()
+    await openSettings(h)
+    await settle(h, () => h.switched.length === 1)
+    // 档位不算可用性：默认模型带 #high 仍然可用，超额旗舰切到它而不是报「不可用」。
+    expect(h.switched[0]).toMatchObject({
+      sessionID: "f1",
+      model: { providerID: "p", id: "flash", variant: "high" },
+    })
+    expect(h.toasts.at(-1)).toContain("已把 1 个超额旗舰切到 Flash#high")
+    expect(h.toasts.at(-1)).not.toContain("不可用")
+  } finally {
+    h.app.renderer.destroy()
+  }
+})
+
 test("inherit resolves the target from the current root model", async () => {
   // 两个子代理各自被显式固定到 Flash 并留下旗舰 marker；root 默认策略是跟随会话，
   // 所以目标就是 root 当前模型。

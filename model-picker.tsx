@@ -194,9 +194,13 @@ export function ModelPicker(props: {
     const row = picks()[activeIndex()]
     if (row) props.onFavorite(row.model)
   }
-  /** Esc goes back to the model list; at the model level it falls through to the dialog close. */
+  /** Esc goes back to the model list; at the model level it closes the dialog. */
   function back() {
-    if (level() !== "variant") return false
+    if (level() !== "variant") {
+      // 一级没有上一层可退：显式关闭对话框，选择 promise 随之结束。
+      props.onClose()
+      return
+    }
     setLevel("model")
     setVariantModel(undefined)
   }
