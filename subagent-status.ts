@@ -6,6 +6,8 @@
  * 全部由调用方注入，所以判定都能被单测直接驱动。宿主接线在 server.ts。
  */
 
+import type { WatchSnapshot } from "./server-state"
+
 /** 派发模式：新建子会话，还是续跑已有子会话。 */
 export type DispatchMode = "new" | "steer"
 
@@ -782,6 +784,10 @@ export type StatusWatcherDeps = {
   nativeNoticeWaitMs?: number
   /** 对账周期（毫秒）。 */
   reconcileIntervalMs?: number
+  /** 看护项落盘：插件 reload 后据此恢复；不注入则不落盘。 */
+  persistWatches?: (watches: WatchSnapshot[]) => void
+  /** 读回落盘的在看护项；不注入则不恢复。 */
+  restoreWatches?: () => WatchSnapshot[]
 }
 
 /** 一次收尾的请求参数。 */
@@ -797,6 +803,8 @@ type SettleRequest = SettleOptions & { retry?: boolean; watch?: StatusWatch }
 export type StatusWatcher = {
   /** 派发成功后登记看护项：同一 childID 的 steer 更新而不是重复登记。 */
   register: (input: StatusWatchInput) => Promise<void>
+  /** 恢复落盘的在看护项（插件 reload 后继续对账）；返回恢复条数。 */
+  restore: () => Promise<number>
   /** 排队一次收尾：同一 child 串行，永不阻塞事件消费。 */
   settle: (childID: string, options?: SettleOptions) => void
   /** 观察当前轮原生 inbox.enqueued；返回 false 表示无 watch、旧轮或状态不可识别。 */
@@ -833,6 +841,42 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
   const busyRetryRequests = new Map<string, SettleRequest>()
 
   const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+  /* ---------------- 看护项落盘与恢复（插件 reload 后继续对账） ---------------- */
+
+  /** 看护项快照：只留恢复对账必需的关键字段。 */
+  const snapshot = (childID: string, watch: StatusWatch): WatchSnapshot => ({
+    childID,
+    parentID: watch.parentID,
+    rootID: watch.rootID,
+    description: watch.description,
+    agent: watch.agent,
+    mode: watch.mode,
+    expected: watch.expected,
+    startedAt: watch.startedAt,
+    backgroundNotified: watch.backgroundNotified,
+    backgroundSignature: watch.backgroundSignature,
+    noticeSeenAt: watch.noticeSeenAt,
+    reminderArmedAt: watch.reminderArmedAt,
+    remindedStates: [...watch.remindedStates],
+    completionBlockedLogged: [...(watch.completionBlockedLogged ?? [])],
+    busyRetries: watch.busyRetries ?? 0,
+  })
+
+  /** 落盘当前看护项；写失败只记日志，不影响看护。 */
+  const persist = () => {
+    if (!deps.persistWatches) return
+    try {
+      deps.persistWatches([...watches.entries()].map(([childID, watch]) => snapshot(childID, watch)))
+    } catch (cause) {
+      write({
+        event: "watch-store-write-failed",
+        decision: "error",
+        phase: "persist",
+        cause: errorText(cause),
+      })
+    }
+  }
 
   /** 对账周期：提醒要等 arm 之后至少再过一个周期。 */
   const reconcileIntervalMs = deps.reconcileIntervalMs ?? STATUS_RECONCILE_INTERVAL_MS
@@ -1048,6 +1092,8 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
     cancelBusyRetry(childID)
     watches.delete(childID)
     cleanupReminderState()
+    // 看护项没了，落盘也要跟着去掉（完成或清理即移除）。
+    persist()
     return true
   }
 
@@ -1196,6 +1242,25 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
     return true
   }
 
+  /**
+   * 提醒判重：pending 补发与兜底提醒共用同一份 `remindedStates`。
+   *
+   * 写入时机统一为「先占权再发送」：两条路径不会对同一 state 各发一次；
+   * 发送失败要归还提醒权，下一拍还能重试。
+   */
+  const reminderClaimed = (watch: StatusWatch, state: CompletionState) => watch.remindedStates.includes(state)
+
+  const claimReminder = (watch: StatusWatch, state: CompletionState): boolean => {
+    if (reminderClaimed(watch, state)) return false
+    watch.remindedStates.push(state)
+    return true
+  }
+
+  const releaseReminder = (watch: StatusWatch, state: CompletionState) => {
+    const index = watch.remindedStates.indexOf(state)
+    if (index >= 0) watch.remindedStates.splice(index, 1)
+  }
+
   /** 对账兜底的提醒：子代理停了但一直没收到完成确认。 */
   const notifyReminder = async (childID: string, watch: StatusWatch, state: CompletionState) => {
     if (!isCurrent(childID, watch)) return false
@@ -1258,9 +1323,12 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
     const messages = await deps.readMessages(childID)
     if (!isCurrent(childID, watch)) return
     const outcomeState = completionState(info.outcome)
-    // shell 起止只说明后台任务变化；显式 execution 事件也可能早于终态落库。
-    // 没有 outcome/idle 证据时保留 watch 并有界重试，不能猜 completed。
-    if (watch.mode === "background" && !hasSessionTerminalEvidence(info)) {
+    // 终态证据门槛：outcome 与 idle 都缺就不是终态。
+    // 后台路径本来就有这道门槛，前台/steer 现在同口径：缺 busy/outcome 字段时
+    // 不能把状态猜成 completed 直接收尾（含淘汰），改走 busy 重试等证据落库。
+    // 显式终态（options.state，来自 execution 事件）也不越过这道门槛：
+    // 没有会话侧证据就不算收尾依据。
+    if (!hasSessionTerminalEvidence(info)) {
       watch.expected = "running"
       if (!options.retry && !watch.busyRetryPending) watch.busyRetries = 0
       scheduleBusyRetry(childID, watch, options)
@@ -1368,6 +1436,10 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
     const previous = settleChains.get(childID) ?? Promise.resolve()
     const next = previous
       .then(() => settleStatus(childID, request))
+      .then(() => {
+        // 收尾会改写 expected/remindedStates 等字段，收完落盘一次。
+        persist()
+      })
       .catch((cause) =>
         write({
           event: "status-notify-failed",
@@ -1422,7 +1494,7 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
           await finishWatch(childID, watch)
           continue
         }
-        if (watch.remindedStates.includes(pending.state)) continue
+        if (reminderClaimed(watch, pending.state)) continue
         // 原生通知仅入队未投递：父会话忙时不补发（宁可不发也不与排队卡重复），
         // 保留 pending 下拍再查；读取失败同样按忙处理。每 child 每 state 只记一次 blocked。
         let parentInfo: Record<string, any> | undefined
@@ -1448,10 +1520,14 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
         // 提醒预算用尽只跳过这条提醒本身，不能中止整轮对账：
         // 其他 watch 的收尾、后台任务识别与淘汰仍要推进。
         if (reminderTotal >= MAX_REMINDERS) continue
-        // 首个兜底 tick 直接发完整完成卡；失败不写 remindedStates，下一拍重试。
+        // 先占提醒权再发：与兜底提醒路径共用同一份判重，同一 state 不会被两条路径各发一次。
+        if (!claimReminder(watch, pending.state)) continue
+        // 首个兜底 tick 直接发完整完成卡；发送失败归还提醒权，下一拍重试。
         const sent = await notifyCompletion(childID, watch, pending.state, pending.text)
-        if (!sent || !isCurrent(childID, watch)) continue
-        watch.remindedStates.push(pending.state)
+        if (!sent || !isCurrent(childID, watch)) {
+          releaseReminder(watch, pending.state)
+          continue
+        }
         watch.noticeSeenAt = now
         reminderTotal += 1
         write({
@@ -1497,7 +1573,7 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
         settle(childID, { force: true, state })
         continue
       }
-      if (watch.remindedStates.includes(state)) continue
+      if (reminderClaimed(watch, state)) continue
       // 提醒预算用尽只跳过这条提醒本身，不能中止整轮对账：
       // 其他 watch 的收尾、后台任务识别与淘汰仍要推进。
       if (reminderTotal >= MAX_REMINDERS) continue
@@ -1539,15 +1615,21 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
       }
       if (!isCurrent(childID, watch)) continue
       if (parentInfo && isSessionBusy(parentInfo)) continue
+      // 先占提醒权再发：与 pending 补发路径共用同一份判重，同一 state 只提醒一次。
+      if (!claimReminder(watch, state)) continue
       const sent = await notifyReminder(childID, watch, state)
-      if (!sent || !isCurrent(childID, watch)) continue
-      watch.remindedStates.push(state)
+      if (!sent || !isCurrent(childID, watch)) {
+        releaseReminder(watch, state)
+        continue
+      }
       watch.noticeSeenAt = watch.noticeSeenAt ?? now
       reminderTotal += 1
       const baselineAfter = await parentActivity(watch.parentID)
       if (isCurrent(childID, watch)) parentReminderBaseline.set(watch.parentID, baselineAfter)
     }
     if (watches.size === 0) cleanupReminderState()
+    // 对账会改写提醒状态，收完落盘一次。
+    persist()
   }
 
   /** 每次登记都是新轮（含 steer）：只继承描述字段，所有通知与重试状态重新计数。 */
@@ -1583,6 +1665,8 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
     // 新轮不能沿用旧轮提醒基线，否则 parent 的正常活动会永久压制本轮提醒。
     parentReminderBaseline.delete(input.parentID)
     cleanupReminderState()
+    // 看护项变化即落盘：插件 reload 后能恢复。
+    persist()
     // 看护项上限：超出后淘汰最旧的一条，并清掉它遗留的运行标记。
     while (watches.size > WATCH_LIMIT) {
       let oldestKey: string | undefined
@@ -1603,12 +1687,114 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
     settle(input.childID, { force: !input.background })
   }
 
+  /**
+   * 恢复落盘的在看护项：插件 reload 后后台子代理的完成通知仍能发出去。
+   *
+   * 失效项丢弃并记日志：子会话读不到、或子会话已经结束（终态证据已落库）都不恢复，
+   * 避免重复打扰 parent；恢复成功的看护项继续走周期对账。
+   */
+  const restore = async (): Promise<number> => {
+    if (stopped) return 0
+    if (!deps.restoreWatches) return 0
+    let snapshots: WatchSnapshot[] = []
+    try {
+      snapshots = deps.restoreWatches()
+    } catch (cause) {
+      write({
+        event: "watch-restore-failed",
+        decision: "error",
+        phase: "restore",
+        cause: errorText(cause),
+      })
+      return 0
+    }
+    let restored = 0
+    for (const item of snapshots) {
+      if (stopped) break
+      const childID = item.childID
+      if (!childID || watches.has(childID)) continue
+      let info: Record<string, any> | undefined
+      try {
+        info = sessionInfo(await deps.readSession(childID))
+      } catch (cause) {
+        write({
+          event: "watch-restore-dropped",
+          decision: "allow",
+          childSessionID: childID,
+          reason: "session-unavailable",
+          cause: errorText(cause),
+        })
+        continue
+      }
+      if (!info) {
+        write({
+          event: "watch-restore-dropped",
+          decision: "allow",
+          childSessionID: childID,
+          reason: "session-missing",
+        })
+        continue
+      }
+      if (hasSessionTerminalEvidence(info)) {
+        write({
+          event: "watch-restore-dropped",
+          decision: "allow",
+          childSessionID: childID,
+          reason: "already-finished",
+        })
+        continue
+      }
+      const watch: StatusWatch = {
+        parentID: item.parentID,
+        rootID: item.rootID,
+        description: item.description ?? "",
+        agent: item.agent ?? "",
+        mode: item.mode === "background" ? "background" : "foreground",
+        expected: item.expected ?? "running",
+        backgroundNotified: item.backgroundNotified === true,
+        backgroundSignature: item.backgroundSignature,
+        noticeSeenAt: item.noticeSeenAt,
+        reminderArmedAt: item.reminderArmedAt,
+        remindedStates: Array.isArray(item.remindedStates) ? [...item.remindedStates] : [],
+        completionBlockedLogged: Array.isArray(item.completionBlockedLogged)
+          ? [...item.completionBlockedLogged]
+          : [],
+        busyRetries: typeof item.busyRetries === "number" ? item.busyRetries : 0,
+        startedAt: typeof item.startedAt === "number" ? item.startedAt : Date.now(),
+        nativeNotices: [],
+      }
+      watches.set(childID, watch)
+      restored += 1
+      write({
+        event: "watch-restored",
+        decision: "allow",
+        childSessionID: childID,
+        parentID: watch.parentID,
+        mode: watch.mode,
+        expected: watch.expected,
+      })
+    }
+    if (restored > 0) {
+      ensureReconcileTimer()
+      // 恢复的看护项继续对账：子代理随后结束时仍能通知 parent。
+      for (const childID of [...watches.keys()]) {
+        if (!snapshots.some((item) => item.childID === childID)) continue
+        settle(childID, { force: true })
+      }
+    }
+    // 落盘只留恢复成功的看护项：失效项不再占位。
+    persist()
+    return restored
+  }
+
   const stop = () => {
     stopped = true
     stopReconcileTimer()
     for (const timer of busyRetryTimers.values()) clearTimeout(timer)
     busyRetryTimers.clear()
     busyRetryRequests.clear()
+    // stop 是 dispose 路径：内存里的看护项清掉，但落盘文件保留，
+    // 下一次 setup 才能据此恢复（完成或清理时才会从文件里移除）。
     watches.clear()
     settleChains.clear()
     parentReminderBaseline.clear()
@@ -1617,6 +1803,7 @@ export function createStatusWatcher(deps: StatusWatcherDeps): StatusWatcher {
 
   return {
     register,
+    restore,
     settle,
     observeNativeNotice,
     observeNativeDelivery,

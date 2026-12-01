@@ -1,12 +1,11 @@
 /**
- * Server 的定时扫描器：超时状态探针、停滞升级与超长上下文自动压缩。
+ * Server 的定时扫描器：超时状态探针、停滞升级、超长上下文自动压缩与收件箱读取。
  *
  * 扫描器只依赖注入的会话查询/compact 回调与状态层声明，入口文件只负责
  * 把它们接到真实 ctx 并启动定时器。
  */
 
-import { existsSync, rmSync } from "node:fs"
-import path from "node:path"
+import { readFileSync, readdirSync } from "node:fs"
 
 import { isCriticSession } from "./critic"
 import { contextWarnThreshold, modelContextWindow } from "./context-policy"
@@ -15,19 +14,23 @@ import { findRoot, readRootCollabEnabled } from "./server-session"
 import { formatStallNotice, messageTime } from "./subagent-status"
 import {
   CONTEXT_WARN_TOKENS,
+  INBOX_RATE_LIMIT,
+  INBOX_RATE_WINDOW_MS,
+  INBOX_SCAN_INTERVAL_MS,
+  INBOX_TEXT_LIMIT,
   PROBE_AFTER_MS,
   PROBE_INTERVAL_MS,
   PROBE_TEXT,
   asArray,
   claimContextCompaction,
   claimProbe,
-  clearContextClaim,
-  contextDropped,
   errorText,
+  inboxDir,
+  inboxFile,
   isObject,
   log,
-  readContextClaim,
-  stateRoot,
+  readInboxOffsets,
+  writeInboxOffsets,
 } from "./server-state"
 
 export type ProbeCandidate = {
@@ -101,30 +104,6 @@ function cachedConfigured(cache: ConfiguredCache, rootID: string, at: number): b
   const cached = cache.get(rootID)
   if (!cached) return undefined
   return at - cached.at < CONFIGURED_TTL_MS ? cached.managed : undefined
-}
-
-/** 跨实例探针声明键：忙碌周期不同就允许再声明一次。 */
-function probeClaimKey(sessionID: string, busy: number): string {
-  return `${sessionID}-busy-${busy}`
-}
-
-/**
- * 默认跨实例声明：按 sessionID + 忙碌周期占用；旧格式（只按 sessionID）的
- * 存量声明按已探处理，避免升级后立刻重复探同一批会话。
- */
-function defaultProbeClaim(sessionID: string, busy: number): boolean {
-  const safe = sessionID.replace(/[^A-Za-z0-9._-]/g, "")
-  const legacy = safe ? path.join(stateRoot(), "probe-claims", safe) : undefined
-  if (legacy && existsSync(legacy)) {
-    // 旧格式只记 sessionID、没有忙碌周期信息：按本周期已探处理；顺手升级成
-    // 「sessionID + busy」新键，后续新的忙碌周期仍可再探。
-    try {
-      rmSync(legacy, { force: true })
-    } catch {}
-    claimProbe(probeClaimKey(sessionID, busy))
-    return false
-  }
-  return claimProbe(probeClaimKey(sessionID, busy))
 }
 
 /**
@@ -430,7 +409,7 @@ export function createCtxProbeScanner(
       }
       return latest > 0 ? latest : undefined
     },
-    claim: options.claim ?? defaultProbeClaim,
+    claim: options.claim ?? claimProbe,
     rootIsEnabled: (rootID) => readRootCollabEnabled(ctx, rootID),
     notifyStall: options.notifyStall,
     log: write,
@@ -499,7 +478,7 @@ export type CtxCompactionScannerDeps = {
   /** 对该子会话执行原生 compact（与手动点「压缩上下文」同一操作）。 */
   compactSession: (childSessionID: string) => Promise<void>
   /** 跨实例去重：返回 false 表示已经压缩过（且长度未下降 ≥30%）。 */
-  claim?: (sessionID: string, tokens: number) => boolean
+  claim?: (sessionID: string, tokens: number, compact: boolean) => boolean
   /** 插件卸载后，尚未完成的扫描不得再读声明或压缩。 */
   signal?: AbortSignal
   log: (record: Record<string, unknown>) => void
@@ -593,15 +572,12 @@ export function createCtxCompactionScanner(deps: CtxCompactionScannerDeps) {
         }
 
         if (deps.signal?.aborted) break
-        const claimed = readContextClaim(candidate.id)
-        const dropped = contextDropped(claimed, tokens)
-        // compact 已生效：清掉声明，允许当前这轮重新压缩。
-        if (dropped) clearContextClaim(candidate.id)
-        if (!isContextOverLimit(tokens, threshold)) continue
-        if (claimed !== undefined && !dropped) continue
-
+        const overLimit = isContextOverLimit(tokens, threshold)
+        // 判重只有一处：声明的写入、清理与「是否已压缩过」都在 claim 里。
+        // 未超阈时也走 claim：它只观察长度下降（compact 生效后清声明）。
         const claim = deps.claim ?? claimContextCompaction
-        if (!claim(candidate.id, tokens)) continue
+        if (!claim(candidate.id, tokens, overLimit)) continue
+        if (!overLimit) continue
         try {
           await deps.compactSession(candidate.id)
           compacted++
@@ -680,7 +656,7 @@ export function createCtxContextCompactionScanner(
   ctx: any,
   options: {
     now?: () => number
-    claim?: (sessionID: string, tokens: number) => boolean
+    claim?: (sessionID: string, tokens: number, compact: boolean) => boolean
     log?: (record: Record<string, unknown>) => void
     limit?: number
     signal?: AbortSignal
@@ -763,6 +739,255 @@ export function startProbeTimer(
     intervalMs,
     stop() {
       clear(handle)
+    },
+  }
+}
+
+/**
+ * 收件箱定时器：自续期的 setTimeout，不与探针周期共用 setInterval。
+ *
+ * 用 setTimeout 而不是 setInterval：收件箱要秒级响应，探针周期是 5 分钟；
+ * 两者分开后 dispose 各自清理，互不影响。
+ */
+export function startInboxTimer(
+  scan: () => Promise<unknown>,
+  options: {
+    intervalMs?: number
+    setTimeoutFn?: (handler: () => void, ms: number) => any
+    clearTimeoutFn?: (handle: any) => void
+  } = {},
+) {
+  const intervalMs = options.intervalMs ?? INBOX_SCAN_INTERVAL_MS
+  const set = options.setTimeoutFn ?? setTimeout
+  const clear = options.clearTimeoutFn ?? clearTimeout
+  let handle: any
+  let stopped = false
+  const tick = async () => {
+    if (stopped) return
+    try {
+      await scan()
+    } catch {
+      // 扫描失败只记日志，定时器继续。
+    }
+    if (stopped) return
+    handle = set(tick, intervalMs)
+    try {
+      handle?.unref?.()
+    } catch {}
+  }
+  handle = set(tick, intervalMs)
+  try {
+    handle?.unref?.()
+  } catch {}
+  return {
+    intervalMs,
+    stop() {
+      stopped = true
+      clear(handle)
+    },
+  }
+}
+
+/* ------------------------------------------------------------------ 收件箱 */
+
+/** 收件箱消息种类：progress 只落日志，question/blocked 才转给 root。 */
+export type InboxKind = "progress" | "question" | "blocked"
+
+/** 收件箱里的一条消息。 */
+export type InboxEntry = {
+  /** 写入时刻（ISO 字符串，缺省不校验）。 */
+  at?: string
+  kind: InboxKind
+  text: string
+}
+
+/** 解析一行 JSONL；坏行或未知 kind 返回 undefined（调用方只记日志）。 */
+export function parseInboxEntry(line: string): InboxEntry | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    return undefined
+  }
+  if (!isObject(parsed)) return undefined
+  const kind = parsed.kind
+  if (kind !== "progress" && kind !== "question" && kind !== "blocked") return undefined
+  const text = typeof parsed.text === "string" ? parsed.text : ""
+  const at = typeof parsed.at === "string" ? parsed.at : undefined
+  return { at, kind, text }
+}
+
+/** 求助提示正文：带子会话 ID 与摘要。 */
+export function formatInboxNotice(input: { childID: string; kind: InboxKind; text: string }): string {
+  const label = input.kind === "question" ? "请求裁决" : "报告阻塞"
+  return `[superagent] 子代理 ${input.childID} ${label}：${input.text}`
+}
+
+/** 收件箱扫描器需要的依赖：读文件与转发提示。 */
+export type InboxScannerDeps = {
+  /** 转发一条求助/阻塞提示；失败只记日志，不影响扫描。 */
+  deliver: (input: { childID: string; kind: InboxKind; text: string }) => Promise<void> | void
+  /** 判定日志。 */
+  log?: (record: Record<string, unknown>) => void
+  /** 收件箱目录；缺省取状态目录下的 inbox/。 */
+  dir?: string
+  /** 读已读偏移；缺省取状态目录下的 inbox-offsets.json。 */
+  readOffsets?: () => Record<string, number>
+  /** 写已读偏移。 */
+  writeOffsets?: (offsets: Record<string, number>) => void
+  /** 每窗口最多处理几条；缺省 5。 */
+  rateLimit?: number
+  /** 限频窗口（毫秒）；缺省 60 秒。 */
+  rateWindowMs?: number
+  /** 单条正文上限；缺省 500 字符。 */
+  textLimit?: number
+  now?: () => number
+}
+
+/**
+ * 收件箱扫描器：子代理往 `inbox/<childSessionID>.jsonl` 追加一行 JSON，
+ * 这里按文件记住已读 offset、只处理新行。
+ *
+ * - question/blocked → 走注入的转发回调（复用 root 通知通道）；
+ * - progress → 只记 `inbox-progress` 日志，不打扰 root；
+ * - 限频：每个子会话每个窗口最多处理 rateLimit 条，超出记 `inbox-rate-limited`；
+ * - 单条正文截断到 textLimit 字符；
+ * - 读取或解析失败只记日志；收件箱文件不会被删除，子会话失效后仍可读。
+ */
+export function createInboxScanner(deps: InboxScannerDeps) {
+  const write = deps.log ?? log
+  const dir = deps.dir ?? inboxDir()
+  const readOffsets = deps.readOffsets ?? readInboxOffsets
+  const writeOffsets = deps.writeOffsets ?? writeInboxOffsets
+  const rateLimit = deps.rateLimit ?? INBOX_RATE_LIMIT
+  const rateWindowMs = deps.rateWindowMs ?? INBOX_RATE_WINDOW_MS
+  const textLimit = deps.textLimit ?? INBOX_TEXT_LIMIT
+  const now = deps.now ?? Date.now
+  /** 每个子会话最近几条消息的时间戳：限频用。 */
+  const hits = new Map<string, number[]>()
+  /** 已读偏移：childID → 已消费的字节数。 */
+  let offsets = readOffsets()
+
+  /** 限频判定：窗口内条数用尽就丢弃这一条。 */
+  const allowed = (childID: string, at: number): boolean => {
+    const recent = (hits.get(childID) ?? []).filter((time) => at - time < rateWindowMs)
+    if (recent.length >= rateLimit) {
+      hits.set(childID, recent)
+      return false
+    }
+    recent.push(at)
+    hits.set(childID, recent)
+    return true
+  }
+
+  const scan = async (): Promise<number> => {
+    let names: string[]
+    try {
+      names = readdirSync(dir)
+    } catch {
+      // 目录还没有：没有消息可读，不是错误。
+      return 0
+    }
+    let processed = 0
+    let dirty = false
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue
+      const childID = name.slice(0, -".jsonl".length)
+      if (!childID) continue
+      const file = inboxFile(childID, dir)
+      if (!file) continue
+      let buffer: Buffer
+      try {
+        buffer = readFileSync(file)
+      } catch (cause) {
+        write({
+          event: "inbox-read-failed",
+          decision: "error",
+          childSessionID: childID,
+          cause: errorText(cause),
+        })
+        continue
+      }
+      const offset = offsets[childID] ?? 0
+      // 文件被截短或换写：偏移失效，从头读起。
+      const start = offset > buffer.length ? 0 : offset
+      if (start !== offset) {
+        write({
+          event: "inbox-offset-reset",
+          decision: "allow",
+          childSessionID: childID,
+          note: "收件箱文件变小，按从头读起",
+        })
+      }
+      const text = buffer.subarray(start).toString("utf8")
+      const lastBreak = text.lastIndexOf("\n")
+      // 没有完整行：可能正写到一半，等下次再读。
+      if (lastBreak < 0) continue
+      const consumed = text.slice(0, lastBreak + 1)
+      offsets[childID] = start + Buffer.byteLength(consumed, "utf8")
+      dirty = true
+      const lines = consumed
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+      for (const line of lines) {
+        const entry = parseInboxEntry(line)
+        if (!entry) {
+          write({
+            event: "inbox-parse-failed",
+            decision: "allow",
+            childSessionID: childID,
+            note: "坏行已跳过，不重试",
+          })
+          continue
+        }
+        const at = now()
+        if (!allowed(childID, at)) {
+          write({
+            event: "inbox-rate-limited",
+            decision: "allow",
+            childSessionID: childID,
+            kind: entry.kind,
+            limit: rateLimit,
+            windowMs: rateWindowMs,
+          })
+          continue
+        }
+        const summary = entry.text.length > textLimit ? entry.text.slice(0, textLimit) : entry.text
+        processed += 1
+        if (entry.kind === "progress") {
+          write({
+            event: "inbox-progress",
+            decision: "allow",
+            childSessionID: childID,
+            text: summary,
+          })
+          continue
+        }
+        try {
+          await deps.deliver({ childID, kind: entry.kind, text: summary })
+        } catch (cause) {
+          write({
+            event: "inbox-deliver-failed",
+            decision: "error",
+            childSessionID: childID,
+            kind: entry.kind,
+            cause: errorText(cause),
+          })
+        }
+      }
+    }
+    if (dirty) writeOffsets(offsets)
+    return processed
+  }
+
+  return {
+    scan,
+    /** 当前已读偏移（测试与排查用）。 */
+    offsets: () => ({ ...offsets }),
+    /** 重新读一次偏移文件（多实例共享落盘偏移时用）。 */
+    reload: () => {
+      offsets = readOffsets()
     },
   }
 }

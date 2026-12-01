@@ -232,9 +232,13 @@ const COMMUNICATION_LINE =
 /** Inline budgets; anything longer travels as a pointer, not as inline text. */
 const BUDGET_LINE = `预算（内联+指针）：派工任务书内联上限 ${TASK_BRIEF_INLINE_LIMIT} 字，超出部分放文件/消息并在任务书里给指针；报告中单条命令输出内联上限 ${COMMAND_OUTPUT_INLINE_LIMIT} 字，超出给 path:行号 或日志文件指针，不整段粘贴。任务书正文只留决策与指针，背景、证据与审计清单放附件文件；前置阅读只给行号段，不要求重读全套规范。`
 
-/** 验证预算：默认跑聚焦验证，重命令留给集成统一执行。 */
+/** 验证预算：默认跑聚焦验证；全量与慢速套件留给集成阶段统一执行。 */
 const VERIFY_LINE =
-  "验证预算：默认只跑受影响文件的聚焦验证；类型检查与全量测试在交付前各跑一次，慢速套件（如每文件一个进程的 DOM 测试）只跑受影响文件并先探耗时；全量与慢速套件由 Superagent 在集成时统一执行，同一 root 不并行跑重命令。"
+  "验证预算：默认只跑受影响文件的聚焦验证，不跑全量与慢速套件（如每文件一个进程的 DOM 测试）；类型检查只覆盖受影响文件，同一 root 不并行跑重命令；全量与慢速套件由 Superagent 在集成时统一执行（几片改动交付后），失败输出交回对应子代理聚焦复现。"
+
+/** 中途求助通道：子代理写收件箱，Superagent 用 steer 回话。 */
+const INBOX_LINE =
+  "中途求助（不结束回合）：需要 Superagent 裁决又不想停下手上的活时，把一行 JSON 追加到收件箱（宿主 shell 环境已有 OPENCODE_SESSION_ID，默认 $HOME/.local/state/opencode/superagent/inbox/${OPENCODE_SESSION_ID}.jsonl；也可用 SUPERAGENT_INBOX_FILE 覆盖）：mkdir -p \"$(dirname \"${SUPERAGENT_INBOX_FILE:-$HOME/.local/state/opencode/superagent/inbox/${OPENCODE_SESSION_ID}.jsonl}\")\" && printf '{\"at\":\"%s\",\"kind\":\"question\",\"text\":\"要问的事\"}\\n' \"$(date -Iseconds)\" >> \"${SUPERAGENT_INBOX_FILE:-$HOME/.local/state/opencode/superagent/inbox/${OPENCODE_SESSION_ID}.jsonl}\"；写完立刻继续执行，不等回复。kind ∈ progress | question | blocked：progress 只落日志，question 与 blocked 才转给 Superagent；每子会话每分钟最多 5 条、单条 500 字符以内，不写密钥与凭证。Superagent 的裁决用 steer 排队投递，子代理下一步即可收到；不新增第二条主→子通道。"
 
 /** Reading discipline while the Subagent works; applies to every level. */
 const CONTEXT_DISCIPLINE_LINE =
@@ -375,6 +379,7 @@ export function renderReportOnlyProtocol(contract: OversightContract, reportStyl
     HEARTBEAT_LINE,
     PROGRESS_LINE,
     DECISION_LINE,
+    INBOX_LINE,
     VERIFY_LINE,
     REPORT_HEADER_INTRO,
     ...REPORT_HEADER_LINES,

@@ -98,6 +98,31 @@
  *  - 每个子会话只自动压缩一次（`ctx-claims/` 落盘声明，记着上次压缩时的 token 数）；
  *    若当前长度较上次压缩下降 ≥30%（compact 已生效），清掉声明，允许再次压缩。
  *  - 该 root 的协作总开关关闭、critic 会话、root 自身、已结束的子会话都跳过；压缩失败只记日志。
+ *
+ * 重命令同 root 互斥：
+ *  - `execute.before` 对 shell/bash 调用用纯函数识别重命令（全量 `bun test`（不带文件参数）、
+ *    `test:dom`、`tsc`/`tsgo`/`typecheck`），命中则按 root 串行：后一个等前一个结束。
+ *  - 只有 superagent 协作开启的 root 才排队：未托管会话直接放行，不改变其 shell 行为。
+ *  - 等待上限 10 分钟，超时放行并记 `heavy-wait-timeout`，不死锁；
+ *    非重命令、非 shell 工具、root 解析失败都直接放行，行为不变。
+ *
+ * 工具输出超长落盘：
+ *  - `execute.after` 对 read/grep/shell 的超长输出（超过 8000 字符）把完整输出写到
+ *    `stateRoot()/tool-output/<callID>.log`，回传内容保留前 4000 字符并附指针；
+ *    结果结构改写不了时只记 `tool-output-oversize`，绝不破坏工具结果。
+ *
+ * 收件箱（子代理 → Superagent，不结束回合）：
+ *  - 子代理往 `stateRoot()/inbox/<childSessionID>.jsonl` 追加一行 `{at, kind, text}`，
+ *    `kind ∈ progress | question | blocked`；server 每 5 秒扫一次，按文件记住已读 offset。
+ *  - question/blocked 走既有 root 通知通道转给 Superagent（含子会话 ID 与摘要）；
+ *    progress 只记 `inbox-progress` 日志，不打扰 root。
+ *  - 每子会话每分钟最多 5 条（超出记 `inbox-rate-limited`），单条正文截断 500 字符；
+ *    读取或解析失败只记日志，收件箱文件不会被删除，子会话失效后仍可读。
+ *
+ * 看护项持久化：
+ *  - 在看护项的关键字段落盘到 `stateRoot()/watch.json`，变更时写入、完成或清理时移除；
+ *    setup 时恢复仍在跑的在看护项（失效项丢弃并记日志），插件 reload 后后台子代理
+ *    完成仍能通知 parent。
  */
 
 
@@ -129,6 +154,9 @@ import { DEFAULT_OVERSIGHT_LEVEL } from "./oversight"
 import {
   createCtxContextCompactionScanner,
   createCtxProbeScanner,
+  createInboxScanner,
+  formatInboxNotice,
+  startInboxTimer,
   startProbeTimer,
 } from "./server-scanners"
 import { startServerEventSubscription } from "./server-events"
@@ -173,6 +201,7 @@ import {
 import {
   DEFAULT_MAX_SUBAGENTS,
   DenyError,
+  INBOX_SCAN_INTERVAL_MS,
   MAX_SUBAGENTS_KEY,
   PLUGIN_ID,
   QUOTA_TIER_DOWN,
@@ -180,10 +209,14 @@ import {
   asArray,
   claimCriticReview,
   collabEnabledFromEntries,
+  createHeavyCommandGate,
   errorText,
   isObject,
   log,
   pruneClaims,
+  readWatchStore,
+  spillToolOutput,
+  writeWatchStore,
 } from "./server-state"
 import { SUPERAGENT_SKILLS } from "./skills"
 import { createCompletionEvictor } from "./subagent-evict"
@@ -206,6 +239,11 @@ export {
   CONTEXT_WARN_TOKENS,
   DEFAULT_LOG_FILE,
   FALLBACK_RETRY_DELAY_MS,
+  HEAVY_WAIT_TIMEOUT_MS,
+  INBOX_RATE_LIMIT,
+  INBOX_RATE_WINDOW_MS,
+  INBOX_SCAN_INTERVAL_MS,
+  INBOX_TEXT_LIMIT,
   OVERSIGHT_LEVEL_KEY,
   PROBE_AFTER_MS,
   PROBE_INTERVAL_MS,
@@ -213,6 +251,8 @@ export {
   QUOTA_LIMIT_FLOOR,
   QUOTA_TIER_DOWN,
   STALE_AFTER_MS,
+  TOOL_OUTPUT_INLINE_CHARS,
+  TOOL_OUTPUT_INLINE_LIMIT,
   clearContextClaim,
   claimContextCompaction,
   claimCriticReview,
@@ -221,14 +261,25 @@ export {
   COLLAB_ENABLED_KEY,
   contextClaimFile,
   contextDropped,
+  createHeavyCommandGate,
   eventSessionID,
+  heavyCommandKind,
+  inboxDir,
+  inboxFile,
+  inboxOffsetsFile,
   log,
   logFile,
   readCollabState,
   readContextClaim,
+  readInboxOffsets,
+  readWatchStore,
+  spillToolOutput,
   stateRoot,
+  watchStoreFile,
+  writeInboxOffsets,
+  writeWatchStore,
 } from "./server-state"
-export type { Child, CollabSwitchState } from "./server-state"
+export type { Child, CollabSwitchState, HeavyCommandKind, WatchSnapshot } from "./server-state"
 export type { ModelRef } from "./server-models"
 export type { FallbackConfig } from "./server-models"
 export {
@@ -236,16 +287,20 @@ export {
   createCtxCompactionScanner,
   createCtxContextCompactionScanner,
   createCtxProbeScanner,
+  createInboxScanner,
   createProbeScanner,
   contextTokens,
+  formatInboxNotice,
   isContextOverLimit,
+  parseInboxEntry,
   shouldCheckContext,
   shouldProbe,
   STALL_PROBE_LIMIT,
+  startInboxTimer,
   startProbeTimer,
   toProbeCandidate,
 } from "./server-scanners"
-export type { CtxCompactionScannerDeps, ProbeCandidate, ProbeScannerDeps } from "./server-scanners"
+export type { CtxCompactionScannerDeps, InboxKind, InboxEntry, InboxScannerDeps, ProbeCandidate, ProbeScannerDeps } from "./server-scanners"
 export {
   classifyEvictFailure,
   detectSteerModelChange,
@@ -328,6 +383,12 @@ export const SCOPE_DENY_MESSAGE = "写入路径超出任务书范围，需 Super
 function reconcileIntervalMs() {
   const raw = Number(process.env.SUPERAGENT_STATUS_RECONCILE_MS)
   return Number.isFinite(raw) && raw >= 50 ? raw : STATUS_RECONCILE_INTERVAL_MS
+}
+
+/** 收件箱扫描周期：默认 5s；`SUPERAGENT_INBOX_INTERVAL_MS` 只用于测试与排查。 */
+function inboxIntervalMs() {
+  const raw = Number(process.env.SUPERAGENT_INBOX_INTERVAL_MS)
+  return Number.isFinite(raw) && raw >= 50 ? raw : INBOX_SCAN_INTERVAL_MS
 }
 
 /** 限额备用模型的计时窗口（毫秒）：默认 60s；`SUPERAGENT_FALLBACK_TIMEOUT_MS` 只用于测试与排查。 */
@@ -1047,7 +1108,26 @@ export default {
       },
       write: log,
       reconcileIntervalMs: reconcileIntervalMs(),
+      // 看护项落盘：插件 reload 后恢复仍在跑的在看护项，完成或清理时移除。
+      persistWatches: (watches) => {
+        writeWatchStore(watches)
+      },
+      restoreWatches: () => readWatchStore(),
     })
+
+    // 插件 reload 后恢复落盘的在看护项：后台子代理完成时仍能通知 parent。
+    try {
+      const restored = await watcher.restore()
+      if (restored > 0) {
+        log({ event: "watch-restore-done", decision: "allow", count: restored })
+      }
+    } catch (cause) {
+      log({
+        event: "watch-restore-failed",
+        decision: "error",
+        cause: errorText(cause),
+      })
+    }
 
     /** 派发成功后的接线：登记看护项并触发第一次收尾检查。 */
     const onDispatch: SubagentDispatchHook = async (input) => {
@@ -1479,7 +1559,29 @@ export default {
       throw new DenyError(SCOPE_DENY_MESSAGE)
     }
 
+    /**
+     * 重命令闸门：同一 root 的重命令（全量测试、DOM 测试、类型检查）排队执行，
+     * 后一个等前一个结束；等待有 10 分钟上限，超时放行并记 `heavy-wait-timeout`。
+     * 只有 superagent 协作开启的 root 才排队：未托管会话直接放行，不改变其 shell 行为。
+     */
+    const heavyGate = createHeavyCommandGate({
+      resolveRoot: async (sessionID) => {
+        try {
+          return await findRoot(ctx, sessionID)
+        } catch {
+          return undefined
+        }
+      },
+      enabled: async (rootID) => collabEnabledForSession(ctx, rootID),
+      log,
+    })
+
     const before = await ctx.tool.hook("execute.before", async (event: any) => {
+      // 重命令互斥先行：命中重命令的 shell 调用按 root 排队。
+      if (event?.tool === "shell" || event?.tool === "bash") {
+        await heavyGate.before(event)
+        return
+      }
       // 写入闸门先行：write/edit 按 scope 判定，其它工具（含 shell）不判定。
       if (event?.tool && SCOPE_GUARDED_TOOLS.includes(event.tool)) {
         await enforceWriteScope(event)
@@ -2199,6 +2301,14 @@ export default {
     }
 
     const after = await ctx.tool.hook("execute.after", async (event: any) => {
+      // 重命令闸门放行：工具结束（成功或失败）都放行同 root 的后继者。
+      try {
+        heavyGate.after(event)
+      } catch {}
+      // 超长工具输出落盘：只改写能安全改写的字段，改不了就只记日志。
+      try {
+        spillToolOutput(event)
+      } catch {}
       if (event?.tool !== TOOL_NAME) return
       let entry: PendingSubagentCall | undefined
       try {
@@ -2522,7 +2632,54 @@ export default {
     const probeTimer = startProbeTimer(async () => {
       await Promise.allSettled([probeScanner.scan(), ctxScanner.scan()])
       reapPendingCalls()
+      // 声明目录按周期清理：不只在 setup 跑一次，避免声明目录无界增长。
+      pruneClaims()
     })
+
+    /**
+     * 收件箱：子代理中途求助的单向通道。
+     *
+     * 子代理往 `stateRoot()/inbox/<childSessionID>.jsonl` 追加一行
+     * `{at, kind, text}`；这里按文件增量读取，只处理新行。
+     * question/blocked 走既有 root 通知通道转给 Superagent，progress 只记日志。
+     */
+    const inboxScanner = createInboxScanner({
+      deliver: async (input) => {
+        // 收件箱只对 Superagent（root）说话：解析不到 root 就只记日志。
+        let target: string | undefined
+        try {
+          target = await findRoot(ctx, input.childID)
+        } catch (cause) {
+          log({
+            event: "inbox-root-failed",
+            decision: "error",
+            childSessionID: input.childID,
+            cause: errorText(cause),
+          })
+        }
+        if (!target) {
+          log({
+            event: "inbox-deliver-skipped",
+            decision: "allow",
+            childSessionID: input.childID,
+            kind: input.kind,
+            note: "解析不到 root 所在会话，只记日志",
+          })
+          return
+        }
+        await notifyParent({
+          sessionID: target,
+          text: formatInboxNotice(input),
+          description: "子代理求助",
+          metadata: { source: "superagent-agents", childID: input.childID, state: input.kind },
+        })
+      },
+      log,
+    })
+    const inboxTimer = startInboxTimer(async () => {
+      await inboxScanner.scan()
+    }, { intervalMs: inboxIntervalMs() })
+    void inboxScanner.scan()
 
     pruneClaims()
 
@@ -2552,6 +2709,9 @@ export default {
       } catch {}
       try {
         probeTimer.stop()
+      } catch {}
+      try {
+        inboxTimer.stop()
       } catch {}
       pending.clear()
       try {

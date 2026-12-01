@@ -167,6 +167,14 @@ describe("汇报提示词的输入预算与验证预算", () => {
     expect(acceptance).not.toContain("任务书正文只留决策与指针")
   })
 
+  test("派工提示词带收件箱模板：写完立刻继续执行，裁决用 steer 回复", () => {
+    const assignment = renderReportOnlyProtocol(resolveOversight({}), "concise")
+    expect(assignment).toContain("中途求助（不结束回合）")
+    expect(assignment).toContain("写完立刻继续执行，不等回复")
+    expect(assignment).toContain("Superagent 的裁决用 steer 排队投递")
+    expect(assignment).toContain("不新增第二条主→子通道")
+  })
+
   test("编排技能与汇报提示词对预算口径一致", () => {
     const content = SUPERAGENT_ORCHESTRATION_SKILL.content
     expect(content).toContain("输入与验证都算预算")

@@ -1,11 +1,11 @@
 /**
- * Server 运行时状态：路径、日志、跨实例声明与通用小工具。
+ * Server 运行时状态：路径、日志、跨实例声明、重命令闸门与工具输出落盘。
  *
  * 这些函数只依赖文件系统和进程环境，不依赖插件 ctx；server 的钩子接线与
  * 扫描器都从这里取日志和声明入口，避免状态散落在入口文件里。
  */
 
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 
@@ -174,9 +174,84 @@ export function claimCriticReview(claimID: string | undefined, dir: string = cri
   return claimOnce(dir, claimID)
 }
 
-/** 探针声明：同一子会话只允许一个插件实例发探针。 */
-export function claimProbe(sessionID: string | undefined, dir: string = probeClaimDir()): boolean {
-  return claimOnce(dir, sessionID)
+/**
+ * 探针声明：按 sessionID 单键声明，忙碌周期写在声明内容里。
+ *
+ * - 条目不存在：创建条目并写入忙碌周期，返回 true（本次由本实例探）；
+ * - 条目存在且忙碌周期相同：返回 false（同一周期已探过）；
+ * - 忙碌周期不同：覆盖写入并返回 true（新周期可再探）；
+ * - 旧声明（只有 sessionID、没有忙碌周期内容）：按已探处理，并补写当前周期。
+ *
+ * 声明目录因此只按会话增长，不再按忙碌周期增长。
+ */
+export function claimProbe(sessionID: string | undefined, busy?: number, dir?: string): boolean
+export function claimProbe(sessionID: string | undefined, dir: string): boolean
+export function claimProbe(
+  sessionID: string | undefined,
+  busy?: number | string,
+  dir: string = probeClaimDir(),
+): boolean {
+  // 兼容旧调用形态：第二个参数是目录（字符串）时按「无忙碌周期」处理。
+  let cycle: number | undefined
+  let claimDir = dir
+  if (typeof busy === "string") claimDir = busy
+  else if (typeof busy === "number") cycle = busy
+
+  const safe = (sessionID ?? "").replace(/[^A-Za-z0-9._-]/g, "")
+  // 没有会话 ID 就无法去重：放行（与旧的一次性声明同口径）。
+  if (!safe) return true
+  const entry = path.join(claimDir, safe)
+  const cycleFile = path.join(entry, "busy")
+  let fresh = false
+  try {
+    mkdirSync(claimDir, { recursive: true })
+    mkdirSync(entry)
+    fresh = true
+  } catch (cause) {
+    // 目录建不出来：按旧语义放行，不阻断探针。
+    if ((cause as any)?.code !== "EEXIST") return true
+  }
+  if (fresh) {
+    if (!writeProbeCycle(cycleFile, cycle)) {
+      // 周期写不进去：撤掉刚建的条目，下个周期还能再探。
+      try {
+        rmSync(entry, { recursive: true, force: true })
+      } catch {}
+    }
+    return true
+  }
+  const stored = readProbeCycle(cycleFile)
+  if (stored === undefined) {
+    // 旧声明（没有忙碌周期内容）：本周期按已探处理，并补写当前周期。
+    writeProbeCycle(cycleFile, cycle)
+    return false
+  }
+  if (cycle === undefined) return false
+  if (stored === cycle) return false
+  // 新周期：覆盖写入，允许再探一次。
+  writeProbeCycle(cycleFile, cycle)
+  return true
+}
+
+/** 读声明里的忙碌周期；读不到（缺失或损坏）返回 undefined。 */
+function readProbeCycle(file: string): number | undefined {
+  try {
+    const value = Number(readFileSync(file, "utf8").trim())
+    return Number.isFinite(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 写声明里的忙碌周期；没有周期（兼容旧调用）就不写内容。 */
+function writeProbeCycle(file: string, cycle: number | undefined): boolean {
+  if (cycle === undefined) return true
+  try {
+    writeFileSync(file, String(cycle))
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** 上下文压缩声明文件的路径；sessionID 里不允许出现路径分隔符。 */
@@ -210,10 +285,15 @@ export function clearContextClaim(sessionID: string, dir: string = ctxClaimDir()
 /**
  * 上下文压缩声明：`wx` 独占创建，先写成者独占；已有声明时只有
  * 「当前长度较上次压缩下降 ≥30%」才清掉重来，避免多实例重复压缩。
+ *
+ * 这是上下文压缩的唯一判重点：扫描器不再自己读声明、算下降或清声明。
+ * `compact=false` 表示本轮不压缩，只观察长度下降（compact 生效后清声明），
+ * 此时不会新建声明，避免没超阈的会话被提前占掉。
  */
 export function claimContextCompaction(
   sessionID: string,
   tokens: number,
+  compact = true,
   dir: string = ctxClaimDir(),
 ): boolean {
   const file = contextClaimFile(sessionID, dir)
@@ -223,23 +303,32 @@ export function claimContextCompaction(
   } catch {
     return false
   }
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      writeFileSync(file, JSON.stringify({ tokens, at: new Date().toISOString() }), { flag: "wx" })
-      return true
-    } catch (cause) {
-      if ((cause as any)?.code !== "EEXIST") return false
-      const claimed = readContextClaim(sessionID, dir)
-      // 声明文件读不懂（旧格式/半写）：清掉重试一次。
-      if (claimed === undefined) {
-        clearContextClaim(sessionID, dir)
-        continue
-      }
-      if (!contextDropped(claimed, tokens)) return false
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const claimed = readContextClaim(sessionID, dir)
+    if (claimed === undefined) {
+      // 没有声明（首次压缩，或声明文件读不懂）：本轮要压缩才写声明。
+      if (!compact) return false
       clearContextClaim(sessionID, dir)
+      if (writeContextClaim(file, tokens)) return true
+      continue
     }
+    if (!contextDropped(claimed, tokens)) return false
+    // compact 已生效：清掉声明，允许当前这轮重新压缩。
+    clearContextClaim(sessionID, dir)
+    if (!compact) return false
+    if (writeContextClaim(file, tokens)) return true
   }
   return false
+}
+
+/** 独占写上下文压缩声明；已被别的实例写走时返回 false。 */
+function writeContextClaim(file: string, tokens: number): boolean {
+  try {
+    writeFileSync(file, JSON.stringify({ tokens, at: new Date().toISOString() }), { flag: "wx" })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** 清掉过期的声明，避免声明目录无限增长。 */
@@ -282,4 +371,441 @@ export function eventSessionID(event: any): string | undefined {
 
 export function contextDropped(previous: number | undefined, current: number): boolean {
   return previous !== undefined && previous > 0 && previous - current >= previous * CONTEXT_DROP_RATIO
+}
+
+/* ---------------------------------------------------------------- 重命令互斥 */
+
+/** 重命令类型：全量测试、DOM 测试、类型检查。 */
+export type HeavyCommandKind = "test-all" | "dom-test" | "typecheck"
+
+/** 同 root 重命令排队等待的上限：超过就放行并记账，不把宿主堵死。 */
+export const HEAVY_WAIT_TIMEOUT_MS = 10 * 60 * 1000
+
+/**
+ * 识别重命令：纯函数，只看命令文本，不执行任何东西。
+ *
+ * 命中的是「跑全量」的命令：全量 `bun test`（不带文件参数）、`test:dom` 脚本、
+ * 以及 `tsc` / `tsgo` / `typecheck`。定向跑单个文件不算重命令。
+ */
+export function heavyCommandKind(command: string): HeavyCommandKind | undefined {
+  if (typeof command !== "string") return undefined
+  for (const segment of command.split(/&&|\|\||[;\n|]/)) {
+    const kind = heavySegmentKind(segment)
+    if (kind) return kind
+  }
+  return undefined
+}
+
+/** 命令段 → 重命令类型。 */
+function heavySegmentKind(segment: string): HeavyCommandKind | undefined {
+  const tokens = segment.trim().split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return undefined
+  let index = 0
+  if (baseName(tokens[index]) === "env") index += 1
+  // 跳过 `FOO=bar` 形式的环境变量前缀。
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index])) index += 1
+  if (index >= tokens.length) return undefined
+  const program = baseName(tokens[index])
+  const args = tokens.slice(index + 1)
+
+  if (program === "bun") {
+    if (args[0] === "test") {
+      // `bun test <文件>` 是定向跑；不带文件参数才是全量。
+      return args.slice(1).some((arg) => !arg.startsWith("-")) ? undefined : "test-all"
+    }
+    if (args[0] === "run") return scriptKind(args[1])
+    return undefined
+  }
+  if (program === "npm" || program === "pnpm" || program === "yarn") {
+    if (args[0] === "run") return scriptKind(args[1])
+    if (args[0] === "test") return "test-all"
+    return undefined
+  }
+  if (program === "bunx" || program === "npx" || program === "pnpx") {
+    const tool = baseName(args[0] ?? "")
+    if (tool === "tsc" || tool === "tsgo" || tool === "vue-tsc") return "typecheck"
+    return undefined
+  }
+  if (program === "tsc" || program === "tsgo") return "typecheck"
+  return undefined
+}
+
+/** 包管理器脚本名 → 重命令类型。 */
+function scriptKind(script: string | undefined): HeavyCommandKind | undefined {
+  if (!script) return undefined
+  if (script === "test:dom") return "dom-test"
+  if (script === "typecheck" || script === "tsc" || script === "tsgo") return "typecheck"
+  if (script === "test" || script === "test:all") return "test-all"
+  return undefined
+}
+
+/** 取命令名：去掉路径。 */
+function baseName(token: string): string {
+  const trimmed = token.trim()
+  if (!trimmed) return ""
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"))
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
+}
+
+/**
+ * 重命令闸门：同一 root 的重命令排队执行，后一个等前一个结束。
+ *
+ * 只有 superagent 协作开启的 root 才排队：未托管会话直接放行，不改变其 shell 行为。
+ * 等待带上限（默认 10 分钟）：超时后放行并记 `heavy-wait-timeout`，不死锁。
+ * 闸门只做排队与放行，不在等待期间做慢 IO。
+ */
+export function createHeavyCommandGate(deps: {
+  /** 沿 parentID 上溯到 family root。 */
+  resolveRoot: (sessionID: string) => Promise<string | undefined>
+  /** 该 root 是否启用 superagent 协作；未托管会话直接放行。缺省按启用处理。 */
+  enabled?: (rootID: string) => Promise<boolean> | boolean
+  log?: (record: Record<string, unknown>) => void
+  timeoutMs?: number
+}) {
+  const write = deps.log ?? log
+  const timeoutMs = deps.timeoutMs ?? HEAVY_WAIT_TIMEOUT_MS
+  /** root → 该 root 排队中的重命令完成信号。 */
+  const queues = new Map<string, Promise<void>>()
+  /** callID → 放行后继者的回调。 */
+  const releases = new Map<string, () => void>()
+
+  return {
+    /** 工具执行前：命中重命令时按 root 排队等待。 */
+    async before(event: any): Promise<void> {
+      const tool = typeof event?.tool === "string" ? event.tool : ""
+      if (tool !== "shell" && tool !== "bash") return
+      const input = isObject(event?.input) ? event.input : undefined
+      const command = typeof input?.command === "string" ? input.command : ""
+      const kind = heavyCommandKind(command)
+      if (!kind) return
+      const sessionID = typeof event.sessionID === "string" ? event.sessionID : undefined
+      if (!sessionID) return
+      let rootID: string | undefined
+      try {
+        rootID = await deps.resolveRoot(sessionID)
+      } catch (cause) {
+        write({
+          event: "heavy-root-failed",
+          decision: "allow",
+          sessionID,
+          kind,
+          cause: errorText(cause),
+        })
+        return
+      }
+      if (!rootID) return
+      // 协作开关：未托管的 root 不排队，直接放行（不改变其 shell 行为）。
+      if (deps.enabled) {
+        let managed = true
+        try {
+          managed = await deps.enabled(rootID)
+        } catch (cause) {
+          write({
+            event: "heavy-collab-failed",
+            decision: "allow",
+            root: rootID,
+            sessionID,
+            kind,
+            cause: errorText(cause),
+            note: "协作开关读取失败，按启用处理",
+          })
+          managed = true
+        }
+        if (!managed) {
+          write({
+            event: "heavy-skipped",
+            decision: "allow",
+            root: rootID,
+            sessionID,
+            callID: typeof event.id === "string" ? event.id : null,
+            kind,
+            note: "该 root 未启用 superagent 协作，不排队",
+          })
+          return
+        }
+      }
+      const previous = queues.get(rootID)
+      let release: (() => void) | undefined
+      const done = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const next = previous ? previous.then(() => done) : done
+      queues.set(rootID, next)
+      void next.finally(() => {
+        if (queues.get(rootID) === next) queues.delete(rootID)
+      })
+      const callID = typeof event.id === "string" ? event.id : undefined
+      if (callID) {
+        releases.set(callID, () => {
+          releases.delete(callID)
+          release?.()
+        })
+      }
+      if (!previous) return
+      // 等前一个同 root 的重命令结束；超时放行并记账。
+      const timedOut = await waitWithTimeout(previous, timeoutMs)
+      if (!timedOut) return
+      write({
+        event: "heavy-wait-timeout",
+        decision: "allow",
+        root: rootID,
+        sessionID,
+        callID: callID ?? null,
+        kind,
+        timeoutMs,
+      })
+    },
+    /** 工具执行后：放行后继者（成功与失败都放行）。 */
+    after(event: any): void {
+      const callID = typeof event?.id === "string" ? event.id : undefined
+      if (!callID) return
+      const release = releases.get(callID)
+      if (!release) return
+      release()
+    },
+  }
+}
+
+/** 等待 promise：超时返回 true，正常结束返回 false。 */
+function waitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(true), timeoutMs)
+    void promise.then(() => {
+      clearTimeout(timer)
+      resolve(false)
+    })
+  })
+}
+
+/* ------------------------------------------------------------ 工具输出落盘 */
+
+/** 工具输出内联上限：超过就把完整输出落盘，只回传前 4000 字符与指针。 */
+export const TOOL_OUTPUT_INLINE_LIMIT = 8000
+/** 落盘后回传的字符数。 */
+export const TOOL_OUTPUT_INLINE_CHARS = 4000
+/** 可能产出超长输出的工具：读文件、搜索与 shell。 */
+const TOOL_OUTPUT_TOOLS = new Set(["read", "grep", "shell", "bash"])
+
+/** 工具结果里模型会看到的文本与可安全改写的字段。 */
+type ToolOutputTarget =
+  | { kind: "content-string"; text: string }
+  | { kind: "content-array"; text: string }
+  | { kind: "output-string"; text: string }
+  | { kind: "none" }
+
+/**
+ * 工具输出超长落盘：完整输出写 `stateRoot()/tool-output/<callID>.log`，
+ * 回传内容保留前 4000 字符并追加指针。
+ *
+ * 改写不了（结果结构不认识）时只记 `tool-output-oversize`，绝不破坏工具结果。
+ */
+export function spillToolOutput(event: any, write: (record: Record<string, unknown>) => void = log): void {
+  const tool = typeof event?.tool === "string" ? event.tool : ""
+  const callID = typeof event?.id === "string" ? event.id : undefined
+  try {
+    if (!TOOL_OUTPUT_TOOLS.has(tool)) return
+    if (event?.status !== "completed") return
+    const result = event?.result
+    if (!isObject(result)) return
+    const target = toolOutputTarget(result)
+    if (target.kind === "none") return
+    if (target.text.length <= TOOL_OUTPUT_INLINE_LIMIT) return
+    const file = writeToolOutput(callID ?? "unknown", target.text)
+    const pointer = `完整输出已写入 ${file}（共 ${target.text.length} 字符）`
+    const inline = `${target.text.slice(0, TOOL_OUTPUT_INLINE_CHARS)}\n\n${pointer}`
+    if (!applyInline(result, target, inline)) {
+      write({
+        event: "tool-output-oversize",
+        decision: "allow",
+        tool,
+        callID: callID ?? null,
+        chars: target.text.length,
+        note: "结果结构无法安全改写，保留原输出",
+      })
+      return
+    }
+    write({
+      event: "tool-output-spilled",
+      decision: "allow",
+      tool,
+      callID: callID ?? null,
+      chars: target.text.length,
+      file,
+    })
+  } catch (cause) {
+    write({
+      event: "tool-output-oversize",
+      decision: "error",
+      tool,
+      callID: callID ?? null,
+      cause: errorText(cause),
+    })
+  }
+}
+
+/** 取工具结果里模型会看到的文本（口径与宿主渲染一致：content 优先于 output）。 */
+function toolOutputTarget(result: Record<string, any>): ToolOutputTarget {
+  const content = result.content
+  if (typeof content === "string") return { kind: "content-string", text: content }
+  if (Array.isArray(content) && content.length > 0) {
+    const parts = content.filter(
+      (part) => isObject(part) && part.type === "text" && typeof part.text === "string",
+    )
+    // 只有附件没有文本：模型看到的是附件，输出不必截断。
+    if (parts.length === 0) return { kind: "none" }
+    return { kind: "content-array", text: parts.map((part) => part.text).join("\n") }
+  }
+  if (typeof result.output === "string") return { kind: "output-string", text: result.output }
+  return { kind: "none" }
+}
+
+/** 把回传文本换成截断版；附件等非文本片段原样保留。 */
+function applyInline(result: Record<string, any>, target: ToolOutputTarget, inline: string): boolean {
+  if (target.kind === "content-string") {
+    result.content = inline
+    return true
+  }
+  if (target.kind === "output-string") {
+    result.output = inline
+    return true
+  }
+  if (target.kind !== "content-array") return false
+  const source = Array.isArray(result.content) ? result.content : []
+  const rewritten: any[] = []
+  let replaced = false
+  for (const part of source) {
+    if (isObject(part) && part.type === "text" && typeof part.text === "string") {
+      if (replaced) continue
+      replaced = true
+      rewritten.push({ ...part, text: inline })
+      continue
+    }
+    rewritten.push(part)
+  }
+  if (!replaced) return false
+  result.content = rewritten
+  return true
+}
+
+/** 完整输出落盘路径：`stateRoot()/tool-output/<callID>.log`。 */
+function toolOutputFile(callID: string): string {
+  const safe = callID.replace(/[^A-Za-z0-9._-]/g, "_") || "unknown"
+  return path.join(stateRoot(), "tool-output", `${safe}.log`)
+}
+
+/** 写完整输出；写不进去抛错，由调用方降级为只记日志。 */
+function writeToolOutput(callID: string, text: string): string {
+  const file = toolOutputFile(callID)
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, text)
+  return file
+}
+
+/* ------------------------------------------------------------------ 收件箱 */
+
+/** 收件箱目录：子代理往这里追加 JSONL，server 按文件增量读取。 */
+export function inboxDir(): string {
+  return path.join(stateRoot(), "inbox")
+}
+
+/** 收件箱文件：`<childSessionID>.jsonl`；会话 ID 里不允许出现路径分隔符。 */
+export function inboxFile(childSessionID: string, dir: string = inboxDir()): string | undefined {
+  const safe = (childSessionID ?? "").replace(/[^A-Za-z0-9._-]/g, "")
+  return safe ? path.join(dir, `${safe}.jsonl`) : undefined
+}
+
+/** 单条消息正文上限：超长截断后再转发。 */
+export const INBOX_TEXT_LIMIT = 500
+/** 限频：每个子会话每个窗口最多处理几条消息。 */
+export const INBOX_RATE_LIMIT = 5
+/** 限频窗口（毫秒）。 */
+export const INBOX_RATE_WINDOW_MS = 60_000
+/** 收件箱扫描周期：默认 5 秒。 */
+export const INBOX_SCAN_INTERVAL_MS = 5_000
+
+/** 已读偏移文件：`<childSessionID>` → 已消费的字节数。 */
+export function inboxOffsetsFile(): string {
+  return path.join(stateRoot(), "inbox-offsets.json")
+}
+
+/** 读已读偏移；文件缺失或损坏按空处理。 */
+export function readInboxOffsets(file: string = inboxOffsetsFile()): Record<string, number> {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"))
+    if (!isObject(parsed)) return {}
+    const offsets: Record<string, number> = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) offsets[key] = value
+    }
+    return offsets
+  } catch {
+    return {}
+  }
+}
+
+/** 写已读偏移；写不进去只丢偏移，不影响消息处理。 */
+export function writeInboxOffsets(offsets: Record<string, number>, file: string = inboxOffsetsFile()): void {
+  try {
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(offsets))
+  } catch {}
+}
+
+/* ------------------------------------------------------------ watch 持久化 */
+
+/** watch 持久化文件：插件 reload 后据此恢复仍在跑的在看护项。 */
+export function watchStoreFile(): string {
+  return path.join(stateRoot(), "watch.json")
+}
+
+/** 落盘的看护项快照：只留恢复对账必需的关键字段。 */
+export type WatchSnapshot = {
+  childID: string
+  parentID: string
+  rootID?: string
+  description?: string
+  agent?: string
+  mode?: "foreground" | "background"
+  expected?: "running" | "stopped"
+  startedAt?: number
+  backgroundNotified?: boolean
+  backgroundSignature?: string
+  noticeSeenAt?: number
+  reminderArmedAt?: number
+  remindedStates?: string[]
+  completionBlockedLogged?: string[]
+  busyRetries?: number
+}
+
+/** 读看护项快照；文件缺失或损坏按空处理。 */
+export function readWatchStore(file: string = watchStoreFile()): WatchSnapshot[] {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"))
+    const list = Array.isArray(parsed)
+      ? parsed
+      : isObject(parsed) && Array.isArray(parsed.watches)
+        ? parsed.watches
+        : []
+    const snapshots: WatchSnapshot[] = []
+    for (const item of list) {
+      if (!isObject(item)) continue
+      const childID = typeof item.childID === "string" ? item.childID : ""
+      const parentID = typeof item.parentID === "string" ? item.parentID : ""
+      if (!childID || !parentID) continue
+      snapshots.push({ ...(item as WatchSnapshot), childID, parentID })
+    }
+    return snapshots
+  } catch {
+    return []
+  }
+}
+
+/** 写看护项快照；先写临时文件再改名，避免读到半截 JSON。 */
+export function writeWatchStore(watches: WatchSnapshot[], file: string = watchStoreFile()): void {
+  try {
+    mkdirSync(path.dirname(file), { recursive: true })
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify({ at: new Date().toISOString(), watches }, null, 2))
+    renameSync(tmp, file)
+  } catch {}
 }

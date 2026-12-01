@@ -94,12 +94,21 @@ describe("superagent skills", () => {
   test("orchestration budgets both the input and the verification", () => {
     const content = SUPERAGENT_ORCHESTRATION_SKILL.content
     expect(content).toContain(
-      "- 输入与验证都算预算：任务书内联从简、背景走指针，前置阅读限定行号段；验证以聚焦为主，重命令由集成统一执行。",
+      "- 输入与验证都算预算：任务书内联从简、背景走指针，前置阅读限定行号段；验证以聚焦为主，不跑全量与慢速套件，重命令由 Superagent 在集成时统一执行。",
     )
     const section = content.slice(content.indexOf("## 10."), content.indexOf("## 11."))
     expect(section).toContain("输入与验证都算预算")
     expect(section).toContain("验证以聚焦为主")
     expect(content.length).toBeLessThan(3000)
+  })
+
+  test("orchestration states the inbox channel and the steer answer path", () => {
+    const content = SUPERAGENT_ORCHESTRATION_SKILL.content
+    expect(content).toContain("## 12. 中途求助：收件箱与 steer")
+    expect(content).toContain("写完立刻继续执行，不等回复")
+    expect(content).toContain("question 与 blocked 才转给 Superagent")
+    expect(content).toContain("steer 排队投递")
+    expect(content).toContain("不新增第二条通道")
   })
 
   test("orchestration and the user docs share the input and verification budget", () => {

@@ -121,9 +121,11 @@ describe("subagent reporting boundary", () => {
       expect(text).toContain("任务书正文只留决策与指针，背景、证据与审计清单放附件文件")
       expect(text).toContain("前置阅读只给行号段，不要求重读全套规范")
       expect(text).toContain("验证预算：默认只跑受影响文件的聚焦验证")
-      expect(text).toContain("类型检查与全量测试在交付前各跑一次")
-      expect(text).toContain("慢速套件（如每文件一个进程的 DOM 测试）只跑受影响文件并先探耗时")
+      expect(text).toContain("不跑全量与慢速套件")
+      expect(text).toContain("类型检查只覆盖受影响文件")
+      expect(text).toContain("慢速套件（如每文件一个进程的 DOM 测试）")
       expect(text).toContain("全量与慢速套件由 Superagent 在集成时统一执行")
+      expect(text).toContain("失败输出交回对应子代理聚焦复现")
       expect(text).toContain("同一 root 不并行跑重命令")
       expect(text).toContain("检索用 grep/glob 工具而非 shell 命令，输出超阈值一律落盘")
     }
@@ -133,6 +135,29 @@ describe("subagent reporting boundary", () => {
     const text = renderReportOnlyProtocol(resolveOversight({}))
     expect(text.indexOf("验证预算：")).toBeGreaterThan(text.indexOf("决策边界："))
     expect(text.indexOf("验证预算：")).toBeLessThan(text.indexOf("报告头部固定三行"))
+  })
+
+  test("every level carries the inbox protocol with a copy-paste template", () => {
+    for (const level of [0, 1, 2, 3, 4] as const) {
+      const text = renderReportOnlyProtocol(pinned(level), "detailed")
+      expect(text).toContain("中途求助（不结束回合）")
+      expect(text).toContain('printf \'{"at":"%s","kind":"question","text":"要问的事"}\\n\'')
+      expect(text).toContain("inbox/${OPENCODE_SESSION_ID}.jsonl")
+      expect(text).toContain("SUPERAGENT_INBOX_FILE")
+      expect(text).toContain("mkdir -p")
+      expect(text).not.toContain("<子会话ID>")
+      expect(text).toContain("写完立刻继续执行，不等回复")
+      expect(text).toContain("progress 只落日志，question 与 blocked 才转给 Superagent")
+      expect(text).toContain("每分钟最多 5 条、单条 500 字符以内")
+      expect(text).toContain("Superagent 的裁决用 steer 排队投递")
+      expect(text).toContain("不新增第二条主→子通道")
+    }
+  })
+
+  test("the inbox line sits between the decision boundary and the verification budget", () => {
+    const text = renderReportOnlyProtocol(resolveOversight({}))
+    expect(text.indexOf("中途求助（不结束回合）")).toBeGreaterThan(text.indexOf("决策边界："))
+    expect(text.indexOf("中途求助（不结束回合）")).toBeLessThan(text.indexOf("验证预算："))
   })
 
   test("acceptance tells the Superagent to rule on blocked reports", () => {
