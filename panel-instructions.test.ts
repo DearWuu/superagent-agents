@@ -181,6 +181,24 @@ test("跟随或自动策略：移除残留的默认模型条目", async () => {
   }
 })
 
+test("保护名单以条目为准：本地多出的保护项不再算有效保护", async () => {
+  const h = harness({ entries: { [INSTRUCTION_KEYS.keptSubagents]: "a" } })
+  // 本地多出的 b 从来没写进条目，服务端淘汰不认它。
+  h.root.keptSubagents = { a: true, b: true }
+  await h.actions.initializeInstructions()
+  expect(h.root.keptSubagents).toEqual({ a: true })
+})
+
+test("保护名单回写条目：整体写回当前名单，空名单移除条目", async () => {
+  const h = harness()
+  await h.actions.writeKeptEntry({ a: true, b: true })
+  const written = h.writes.find((write) => write.key === INSTRUCTION_KEYS.keptSubagents)
+  expect(written?.value).toBe("a,b")
+
+  await h.actions.writeKeptEntry({})
+  expect(h.removals).toContain(`${ROOT}:${INSTRUCTION_KEYS.keptSubagents}`)
+})
+
 test("恢复默认写入 inherit 策略并清掉备用与默认模型条目", async () => {
   const h = harness({
     entries: {

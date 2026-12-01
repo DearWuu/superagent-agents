@@ -313,7 +313,11 @@ export function createInstructionActions(deps: {
     return entries
   }
 
-  /** The entry is the source of truth for eviction; merge what it holds on load. */
+  /**
+   * The entry is the source of truth for eviction; the local list only mirrors
+   * it. Local-only protections are dropped: the server never honours them, so
+   * keeping them would show a session as protected that may be evicted.
+   */
   function mergeKeptEntry() {
     const kept = instructionText(INSTRUCTION_KEYS.keptSubagents)
       .split(",")
@@ -321,10 +325,10 @@ export function createInstructionActions(deps: {
       .filter(Boolean)
     if (kept.length === 0) return
     void updateRoot((draft) => {
-      draft.keptSubagents = {
-        ...Object.fromEntries(kept.map((id) => [id, true])),
-        ...draft.keptSubagents,
-      }
+      const current = draft.keptSubagents ?? {}
+      const mirrored = Object.keys(current).length === kept.length && kept.every((id) => Boolean(current[id]))
+      if (mirrored) return
+      draft.keptSubagents = Object.fromEntries(kept.map((id) => [id, true]))
     })
   }
 

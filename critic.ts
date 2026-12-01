@@ -126,6 +126,17 @@ export function isCriticSession(session: { readonly metadata?: Record<string, un
 }
 
 /**
+ * Sessions whose critic marker could not be written. Without the marker they
+ * look like ordinary Subagents, so they are never reviewed again.
+ */
+const markFailedSessions = new Set<string>()
+
+/** True when the session must not be reviewed because its critic marker failed. */
+export function isCriticMarkFailed(sessionID: string): boolean {
+  return markFailedSessions.has(sessionID)
+}
+
+/**
  * Reads the verdict and the differences out of the critic's own answer.
  *
  * A labelled `verdict:` line wins; otherwise the first verdict token in the
@@ -161,9 +172,18 @@ function matchVerdict(text: string): CriticVerdict | undefined {
   return match[1] as CriticVerdict
 }
 
+/**
+ * The differences label, optionally carrying its first entry on the same line.
+ * The label alone, the label with a colon and `differences: - 甲` all match.
+ */
+const DIFFERENCES_LABEL = /^\s*(?:differences|差异|差异项|不一致项)(?:\s*[:：]\s*(.*?))?\s*$/i
+
 function parseDifferences(lines: readonly string[]): string[] {
-  const marker = lines.findIndex((line) => /^\s*(?:differences|差异|差异项|不一致项)\s*[:：]?\s*$/i.test(line))
-  const scope = marker >= 0 ? lines.slice(marker + 1) : lines
+  const marker = lines.findIndex((line) => DIFFERENCES_LABEL.test(line))
+  // The label may share its line with the first entry: the scope still starts
+  // there instead of falling back to the whole answer.
+  const scope =
+    marker >= 0 ? [DIFFERENCES_LABEL.exec(lines[marker])?.[1] ?? "", ...lines.slice(marker + 1)] : lines
   const differences: string[] = []
   for (const line of scope) {
     const bullet = /^\s*(?:[-*•]\s+|\d+[.)]\s+)(.+)$/.exec(line)
@@ -435,6 +455,11 @@ export async function criticReview(
     if (isCriticSession(child)) {
       skipped = true
       note = "跳过：子会话本身是复核会话，避免递归复核"
+    } else if (isCriticMarkFailed(input.childSessionID)) {
+      // 标记没写成的复核会话看起来就是普通子代理，本轮不再对它发起复核。
+      skipped = true
+      note = "跳过：复核会话标记写入失败，本轮不再复核"
+      log?.({ event: "critic-skip-mark-failed", sessionID: input.childSessionID })
     } else {
       const childMessages = await listMessages(input.client, input.childSessionID)
       throwIfAborted(options.signal)
@@ -451,16 +476,27 @@ export async function criticReview(
       criticSessionID = created.id
       throwIfAborted(options.signal)
 
-      // 身份只认 marker：这一步写失败，本会话不会被当成复核会话（它随后仍会被删除，
-      // 但期间可能被计数或再次复核）。
-      await input.client.session.update({
-        sessionID: created.id,
-        metadata: {
-          ...(created.metadata ?? {}),
-          [CRITIC_MARKER_KEY]: true,
-          [CRITIC_TARGET_KEY]: input.childSessionID,
-        },
-      })
+      // 身份只认 marker：写失败时这个会话不会被当成复核会话，记日志并让它本轮
+      // 不再被复核（它随后仍会被删除，但期间可能被计数或再次复核）。
+      try {
+        await input.client.session.update({
+          sessionID: created.id,
+          metadata: {
+            ...(created.metadata ?? {}),
+            [CRITIC_MARKER_KEY]: true,
+            [CRITIC_TARGET_KEY]: input.childSessionID,
+          },
+        })
+      } catch (cause) {
+        markFailedSessions.add(created.id)
+        log?.({
+          event: "critic-mark-failed",
+          sessionID: created.id,
+          childSessionID: input.childSessionID,
+          error: errorText(cause),
+        })
+        throw cause
+      }
       throwIfAborted(options.signal)
 
       await input.client.session.prompt({

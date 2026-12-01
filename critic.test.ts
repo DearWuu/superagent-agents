@@ -33,6 +33,8 @@ type MockOptions = {
   childSession?: CriticSessionInfo
   answer?: string
   createError?: Error
+  updateError?: Error
+  createdID?: string
   neverFinishes?: boolean
 }
 
@@ -45,20 +47,22 @@ function mockClient(options: MockOptions = {}) {
   }
   const child = options.childSession ?? { id: "child-1", title: "修复登录" }
   const answer = options.answer ?? "verdict: 一致\ndifferences:\n- 无"
+  const createdID = options.createdID ?? "critic-1"
 
   const client = {
     session: {
       async create(input: { parentID?: string; agent?: string; title?: string }) {
         if (options.createError) throw options.createError
         calls.created.push(input)
-        return { id: "critic-1", title: input.title }
+        return { id: createdID, title: input.title }
       },
       async get(input: { sessionID: string }) {
         if (input.sessionID === "child-1") return child
-        if (options.neverFinishes) return { id: "critic-1", time: { busy: 2 } }
-        return { id: "critic-1", time: { busy: 2, idle: 3 } }
+        if (options.neverFinishes) return { id: createdID, time: { busy: 2 } }
+        return { id: createdID, time: { busy: 2, idle: 3 } }
       },
       async update(input: { sessionID: string; metadata?: Record<string, unknown> }) {
+        if (options.updateError) throw options.updateError
         calls.updated.push(input)
       },
       async prompt(input: { sessionID: string; text: string }) {
@@ -94,6 +98,18 @@ describe("critic verdict parsing", () => {
   test("collects the differences", () => {
     const parsed = parseCriticVerdict("verdict: 部分不一致\ndifferences:\n- 记录里没有写操作")
     expect(parsed.differences).toEqual(["记录里没有写操作"])
+  })
+
+  test("标记与内容同行：差异照样解析，scope 不退化为全文", () => {
+    const inline = parseCriticVerdict("verdict: 部分不一致\ndifferences: - 报告说改了 A，记录里没有")
+    expect(inline.differences).toEqual(["报告说改了 A，记录里没有"])
+
+    const block = parseCriticVerdict("verdict: 部分不一致\ndifferences:\n- 甲\n- 乙")
+    expect(block.differences).toEqual(["甲", "乙"])
+
+    // 标记前的正文条目不算差异。
+    const scoped = parseCriticVerdict("verdict: 部分不一致\n- 正文里的其它条目\ndifferences: - 真正的差异")
+    expect(scoped.differences).toEqual(["真正的差异"])
   })
 })
 
@@ -282,6 +298,32 @@ describe("critic review", () => {
 
     expect(result.skipped).toBe(true)
     expect(mock.calls.created).toHaveLength(0)
+  })
+
+  test("marker 写失败：记日志并让该会话本轮不再被复核", async () => {
+    const auditDir = await tempDir()
+    const mock = mockClient({ createdID: "critic-mark-failed", updateError: new Error("update down") })
+    const logs: Array<Record<string, unknown>> = []
+
+    const result = await criticReview(
+      { client: mock.client, childSessionID: "child-1", rootID: "root-1", reportText: "报告" },
+      { auditDir, log: (entry) => logs.push(entry) },
+    )
+
+    expect(result.verdict).toBe("证据不足")
+    const failure = logs.find((entry) => entry.event === "critic-mark-failed")
+    expect(failure?.sessionID).toBe("critic-mark-failed")
+    expect(String(failure?.error)).toContain("update down")
+    // 标记没写成就没有复核身份，不再发提示词。
+    expect(mock.calls.prompted).toHaveLength(0)
+
+    // 没有 marker 的复核会话看起来就是普通子代理，本轮不再对它发起复核。
+    const second = await criticReview(
+      { client: mock.client, childSessionID: "critic-mark-failed", rootID: "root-1", reportText: "报告" },
+      { auditDir, log: (entry) => logs.push(entry) },
+    )
+    expect(second.skipped).toBe(true)
+    expect(mock.calls.created).toHaveLength(1)
   })
 
   test("a failed create degrades to 证据不足", async () => {

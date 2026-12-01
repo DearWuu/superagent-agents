@@ -2,6 +2,9 @@
 /**
  * 模型选择器的思考档位选择：一级行尾显示偏好档位，二级列出档位并确认；
  * 以及 pickModel / rememberVariant / applyDefaultModel 的档位写入与下发。
+ *
+ * 口径：选完档位即关闭对话框。真实路径在 panel-model-actions.tsx 的 onSelect
+ * 里调用 dialog.clear()，本文件的选择器桩按同一口径在回传选择后收起选择器。
  */
 import { testRender } from "@opentui/solid"
 import { RGBA } from "@opentui/core"
@@ -9,6 +12,7 @@ import { expect, test, mock } from "bun:test"
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { Show, createSignal } from "solid-js"
 
 mock.module("@opencode/plugin/tui", () => ({ Plugin: { define: (value: unknown) => value } }))
 const { ModelPicker } = await import("./index")
@@ -67,22 +71,27 @@ async function mountPicker(
 ) {
   const commands: Command[] = []
   const picked: Array<{ model: ModelInfo; variant?: string }> = []
+  // 宿主在 onSelect 之后清掉对话框：桩按同一口径收起选择器。
+  const [closed, setClosed] = createSignal(false)
   const app = await testRender(
     () => (
-      <ModelPicker
-        context={{ theme: theme(), keymap: { layer: (factory: () => { commands?: Command[] }) => void commands.push(...(factory().commands ?? [])) } } as never}
-        title="Select model"
-        groups={() => [{ title: "Acme", models: [kimi, plain] }]}
-        favorites={() => new Set<string>()}
-        providerName={() => "Acme"}
-        variantOf={(model) => (model.id === "kimi-k3" ? options.stored : undefined)}
-        onFavorite={() => {}}
-        onSelect={(model, variant) => {
-          picked.push({ model, variant })
-          options.onSelect?.(model, variant)
-        }}
-        onClose={() => options.onClose?.()}
-      />
+      <Show when={!closed()}>
+        <ModelPicker
+          context={{ theme: theme(), keymap: { layer: (factory: () => { commands?: Command[] }) => void commands.push(...(factory().commands ?? [])) } } as never}
+          title="Select model"
+          groups={() => [{ title: "Acme", models: [kimi, plain] }]}
+          favorites={() => new Set<string>()}
+          providerName={() => "Acme"}
+          variantOf={(model) => (model.id === "kimi-k3" ? options.stored : undefined)}
+          onFavorite={() => {}}
+          onSelect={(model, variant) => {
+            picked.push({ model, variant })
+            options.onSelect?.(model, variant)
+            setClosed(true)
+          }}
+          onClose={() => options.onClose?.()}
+        />
+      </Show>
     ),
     { width: 80, height: 40, kittyKeyboard: true },
   )
@@ -106,18 +115,19 @@ test("level one shows the stored variant and level two lists the default plus va
     for (const id of ["none", "low", "medium", "high"]) expect(levels).toContain(id)
     saveShot("variants", levels)
 
-    // The stored variant is highlighted on entry; Enter confirms it and returns to the model list.
+    // The stored variant is highlighted on entry; Enter confirms it and the host closes the dialog.
     picker.press("return")
-    const back = await picker.app.waitForFrame((frame) => frame.includes("Select model"))
-    expect(back).toMatch(/Kimi K3 +Acme +#low/)
+    await picker.app.flush()
     expect(picker.picked).toEqual([{ model: kimi as never, variant: "low" }])
-    saveShot("back", back)
+    // 选完即关：对话框不再停在模型列表上。
+    expect(picker.app.captureCharFrame()).not.toContain("Select model")
+    saveShot("closed", picker.app.captureCharFrame())
   } finally {
     picker.app.renderer.destroy()
   }
 })
 
-test("choosing a variant different from the stored one returns it and keeps the list open", async () => {
+test("choosing a variant different from the stored one returns it and closes the dialog", async () => {
   const picker = await mountPicker({ stored: "low" })
   try {
     picker.press("return")
@@ -127,13 +137,14 @@ test("choosing a variant different from the stored one returns it and keeps the 
     picker.press("return")
     await picker.app.flush()
     expect(picker.picked).toEqual([{ model: kimi as never, variant: "medium" }])
-    expect(picker.app.captureCharFrame()).toContain("Select model")
+    // 选完即关：宿主在 onSelect 之后清掉对话框，不再回到模型列表。
+    expect(picker.app.captureCharFrame()).not.toContain("Select model")
   } finally {
     picker.app.renderer.destroy()
   }
 })
 
-test("the default row clears a stored variant and esc returns to the model list", async () => {
+test("the default row clears a stored variant and closes the dialog", async () => {
   const picker = await mountPicker({ stored: "high" })
   try {
     picker.press("return")
@@ -142,12 +153,23 @@ test("the default row clears a stored variant and esc returns to the model list"
     picker.press("return")
     await picker.app.flush()
     expect(picker.picked).toEqual([{ model: kimi as never, variant: undefined }])
+    // 选完即关：默认档位同样走关闭路径。
+    expect(picker.app.captureCharFrame()).not.toContain("Select model")
+  } finally {
+    picker.app.renderer.destroy()
+  }
+})
 
+test("esc at the variant level returns to the model list", async () => {
+  const picker = await mountPicker({ stored: "high" })
+  try {
     picker.press("return")
     await picker.app.waitForFrame((frame) => frame.includes("默认（不指定档位）"))
     picker.press("escape")
     const back = await picker.app.waitForFrame((frame) => frame.includes("Select model"))
     expect(back).not.toContain("默认（不指定档位）")
+    // 没有选档位就不算选完，对话框还开着。
+    expect(picker.picked).toEqual([])
   } finally {
     picker.app.renderer.destroy()
   }
@@ -177,6 +199,7 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
   const instructions: Array<{ key: string; value: string | number }> = []
   const toasts: string[] = []
   const notices: Array<{ policy: string; value?: string }> = []
+  const clears: number[] = []
   let preferences = { recent: [] as never[], favorite: [] as never[], variant: {} as Record<string, string | undefined> }
   let draft: Record<string, any> = { policies: {}, keptSubagents: {} }
 
@@ -193,7 +216,9 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
           render = renderFn
           showCalled.resolve()
         },
-        clear: () => {},
+        clear: () => {
+          clears.push(Date.now())
+        },
         select: async () => options.dialogSelection,
         prompt: async () => undefined,
         confirm: async () => true,
@@ -245,6 +270,7 @@ function actionHarness(options: { nativeSelection?: unknown; dialogSelection?: u
     instructions,
     toasts,
     notices,
+    clears,
     preferencePath,
     draft: () => draft,
     showCalled: showCalled.promise,
@@ -282,6 +308,8 @@ test("pickModel returns the variant chosen in the bundled picker", async () => {
     const result = await picked
     expect(result).toEqual({ model: kimi as never, providerID: "acme", id: "kimi-k3", variant: "low" })
     expect((await readModelPreference(h.preferencePath)).preference.variant["acme/kimi-k3"]).toBe("low")
+    // 选完即关：宿主在 onSelect 之后清掉对话框。
+    expect(h.clears).toHaveLength(1)
   } finally {
     app.renderer.destroy()
     // No host dialog to clear; keep the demo picker of the harness out of the way.
