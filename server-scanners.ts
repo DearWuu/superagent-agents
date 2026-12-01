@@ -888,8 +888,10 @@ export function createInboxScanner(deps: InboxScannerDeps) {
       // 目录还没有：没有消息可读，不是错误。
       return 0
     }
+    // 每轮开始重读共享 offset：reload 后的新实例与并发实例都从最新位置续读，
+    // 不再拿创建时的旧缓存当基准（同一行因此不会被两个实例各消费一次）。
+    offsets = readOffsets()
     let processed = 0
-    let dirty = false
     for (const name of names) {
       if (!name.endsWith(".jsonl")) continue
       const childID = name.slice(0, -".jsonl".length)
@@ -925,7 +927,9 @@ export function createInboxScanner(deps: InboxScannerDeps) {
       if (lastBreak < 0) continue
       const consumed = text.slice(0, lastBreak + 1)
       offsets[childID] = start + Buffer.byteLength(consumed, "utf8")
-      dirty = true
+      // 先落盘再处理这段行：并发实例与 reload 后的新实例都不会重复消费它
+      // （写盘在 await deliver 之前；投递失败按原语义不重试，行也不再重读）。
+      writeOffsets(offsets)
       const lines = consumed
         .split("\n")
         .map((line) => line.trim())
@@ -977,7 +981,6 @@ export function createInboxScanner(deps: InboxScannerDeps) {
         }
       }
     }
-    if (dirty) writeOffsets(offsets)
     return processed
   }
 

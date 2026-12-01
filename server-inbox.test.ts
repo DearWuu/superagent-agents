@@ -60,6 +60,97 @@ function harness(options: { rateLimit?: number; rateWindowMs?: number } = {}) {
   return { scanner, writes, delivered, append, appendRaw, events, dir, advance: (ms: number) => { now += ms } }
 }
 
+describe("多实例共享同一收件箱", () => {
+  test("两个 scanner 并发扫描：每行只处理一次，offset 落在文件字节数", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "superagent-inbox-shared-"))
+    cleanups.push(dir)
+    // 共享的 offset 存储：两个 scanner 读写同一份（等价于落盘的 inbox-offsets.json）。
+    const store: { offsets: Record<string, number> } = { offsets: {} }
+    const readOffsets = () => ({ ...store.offsets })
+    const writeOffsets = (value: Record<string, number>) => {
+      store.offsets = { ...value }
+    }
+    const content =
+      JSON.stringify({ kind: "progress", text: "推进中" }) + "\n" +
+      JSON.stringify({ kind: "question", text: "要问的事" }) + "\n"
+    const file = path.join(dir, "ses_c1.jsonl")
+    writeFileSync(file, content)
+    const size = Buffer.byteLength(content, "utf8")
+
+    const delivered: Array<{ label: string; childID: string; kind: string }> = []
+    const progressLogs: Array<Record<string, unknown>> = []
+    // 投递人为挂起：模拟第一个实例正卡在 deliver 上时第二个实例开始扫描。
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const makeScanner = (label: string) =>
+      createInboxScanner({
+        dir,
+        log: (record) => {
+          if (record.event === "inbox-progress") progressLogs.push(record)
+        },
+        readOffsets,
+        writeOffsets,
+        deliver: async (input) => {
+          delivered.push({ label, childID: input.childID, kind: input.kind })
+          await gate
+        },
+      })
+
+    const first = makeScanner("A")
+    const second = makeScanner("B")
+    const scans = Promise.all([first.scan(), second.scan()])
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    release?.()
+    await scans
+
+    // 同一行只被一个实例消费：deliver 总数 1（只有 question 走投递），progress 只记一次日志。
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0].kind).toBe("question")
+    expect(progressLogs).toHaveLength(1)
+    // offset 落在文件字节数：整段已被消费，不会再读。
+    expect(store.offsets["ses_c1"]).toBe(size)
+  })
+
+  test("新实例（模拟 reload）接着旧实例的 offset 读，不重复投递", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "superagent-inbox-reload-"))
+    cleanups.push(dir)
+    const store: { offsets: Record<string, number> } = { offsets: {} }
+    const readOffsets = () => ({ ...store.offsets })
+    const writeOffsets = (value: Record<string, number>) => {
+      store.offsets = { ...value }
+    }
+    const delivered: string[] = []
+    writeFileSync(path.join(dir, "ses_c1.jsonl"), JSON.stringify({ kind: "question", text: "要问的事" }) + "\n")
+
+    const old = createInboxScanner({
+      dir,
+      log: () => {},
+      readOffsets,
+      writeOffsets,
+      deliver: async (input) => {
+        delivered.push(input.text)
+      },
+    })
+    expect(await old.scan()).toBe(1)
+    expect(delivered).toHaveLength(1)
+
+    // reload：新建实例，读同一份 offset 文件。
+    const fresh = createInboxScanner({
+      dir,
+      log: () => {},
+      readOffsets,
+      writeOffsets,
+      deliver: async (input) => {
+        delivered.push(input.text)
+      },
+    })
+    expect(await fresh.scan()).toBe(0)
+    expect(delivered).toHaveLength(1)
+  })
+})
+
 describe("收件箱行解析", () => {
   test("三种 kind 都认；坏 JSON 与未知 kind 返回 undefined", () => {
     expect(parseInboxEntry('{"at":"2026-01-01T00:00:00Z","kind":"progress","text":"推进"}')).toEqual({
