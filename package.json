@@ -22,6 +22,7 @@
     "panel-instructions.ts",
     "panel-rows.ts",
     "panel-model-actions.tsx",
+    "panel-settings-actions.ts",
     "panel-notify.ts",
     "panel-eviction.ts",
     "server-state.ts",
